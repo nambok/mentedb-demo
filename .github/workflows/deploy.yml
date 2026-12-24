@@ -25,6 +25,19 @@ jobs:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: us-east-1
 
+      - name: Build frontend
+        run: cd frontend && npm ci && npm run build
+
+      # CloudFront asks for one HTML file per page. The first time, they have to
+      # be there before it does.
+      - name: Put up the pages if there are none yet
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name mentedb-demo-prod \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text || true)
+          if [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ] && ! aws s3 ls "s3://$BUCKET/404.html"; then
+            aws s3 sync frontend/dist/ "s3://$BUCKET" --exclude index.html
+          fi
+
       - name: Deploy CDK (infra + Lambda)
         env:
           HOSTED_ZONE_ID: ${{ vars.HOSTED_ZONE_ID }}
@@ -34,9 +47,6 @@ jobs:
           npm ci
           npm install -g esbuild
           npx cdk deploy --all --require-approval never
-
-      - name: Build frontend
-        run: cd frontend && npm ci && npm run build
 
       - name: Get S3 bucket name from CDK outputs
         id: bucket
@@ -48,8 +58,8 @@ jobs:
       - name: Deploy frontend to S3
         run: |
           aws s3 sync frontend/dist/ s3://${{ steps.bucket.outputs.name }} --delete
-          aws s3 cp frontend/dist/index.html s3://${{ steps.bucket.outputs.name }}/index.html \
-            --cache-control "no-cache, no-store, must-revalidate"
+          aws s3 cp frontend/dist/ s3://${{ steps.bucket.outputs.name }}/ --recursive \
+            --exclude "*" --include "*.html" --cache-control "no-cache, no-store, must-revalidate"
 
       - name: Invalidate CloudFront
         run: |
