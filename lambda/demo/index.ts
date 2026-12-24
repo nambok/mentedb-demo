@@ -7,7 +7,8 @@ import {
   UpdateItemCommand,
   GetItemCommand,
 } from "@aws-sdk/client-dynamodb";
-import { BEDROCK_MODEL_DISPLAY, callBedrock } from "./bedrock";
+import { AGENT_FILE_PRESETS, agentFilePrompt } from "./agentFiles";
+import { BEDROCK_MODEL_DISPLAY, PRICE_PER_MILLION, callBedrock } from "./bedrock";
 import { LONG_AGENT_ID, answerLongQuestion, readLongQuestion } from "./longConversation";
 import { callTool, mentedbRestGet, uuidFrom, type MentedbAccess } from "./mentedb";
 
@@ -290,33 +291,6 @@ function dedupeByContent<T extends { content?: string }>(items: T[]): T[] {
   return out;
 }
 
-// Significant words of a fact, dropping filler so paraphrases of the same thing
-// share a token set. "User is building a SaaS app called TaskPilot..." and
-// "TaskPilot is a SaaS app being built..." both reduce to {taskpilot, saas, ...}.
-function significantTokens(s: string): Set<string> {
-  const stop = new Set([
-    "user", "is", "are", "was", "the", "a", "an", "of", "to", "for", "with",
-    "and", "as", "in", "on", "at", "by", "building", "build", "built", "builds",
-    "being", "use", "uses", "using", "used", "prefer", "prefers", "preferred",
-    "app", "called", "their", "them", "they", "primary", "that", "this", "over",
-    "due", "its", "has", "have", "stack", "tech",
-  ]);
-  return new Set(
-    (s || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .split(/\s+/)
-      .filter((t) => t.length > 1 && !stop.has(t))
-  );
-}
-
-function jaccard(a: Set<string>, b: Set<string>): number {
-  if (!a.size || !b.size) return 0;
-  let inter = 0;
-  for (const t of a) if (b.has(t)) inter++;
-  return inter / (a.size + b.size - inter);
-}
-
 async function handleChat(
   body: ChatRequest,
   secrets: Secrets
@@ -457,6 +431,7 @@ interface ListedMemory {
   tags?: string[];
   health?: number;
   created_at?: string;
+  provenance?: { session_id?: string | null } | null;
 }
 
 interface Replaced {
@@ -565,6 +540,13 @@ interface GraphNode {
   memory_type: string;
   tags: string[];
   health?: number;
+  /** Microseconds since 1970, 0 when not known. */
+  created_at: number;
+  /** One of our own starting facts, not something a visitor said. */
+  example: boolean;
+  /** Written by the conversation that asks, as the engine recorded it; null when
+   *  it did not say. */
+  yours: boolean | null;
 }
 
 interface ExploreEdge {
@@ -574,12 +556,12 @@ interface ExploreEdge {
   weight: number;
 }
 
-// Seeds for the SHARED graph explorer space: neutral, third-person facts (a
-// communal graph is nobody's first person), written to interlink with each
-// other and with the explorer's suggestion chips so relationships form fast.
+// Starting facts for the SHARED graph explorer space, stored when it is empty and
+// shown as examples: neutral, third-person (a communal graph is nobody's first
+// person). How they relate, and what replaces what, is left to the engine.
 const GRAPH_SEEDS: Array<{ content: string; memory_type: string; tags: string[] }> = [
   { content: "The team deploys every Friday afternoon and Sarah reviews each release", memory_type: "procedural", tags: ["team", "deploys"] },
-  { content: "TaskPilot is a sample SaaS project built with Next.js and Postgres", memory_type: "semantic", tags: ["taskpilot", "stack"] },
+  { content: "TaskPilot stores its data in MongoDB", memory_type: "semantic", tags: ["taskpilot", "database"] },
   { content: "TaskPilot moved from MongoDB to Postgres for relational queries", memory_type: "correction", tags: ["taskpilot", "database"] },
   { content: "Max is a golden retriever who is allergic to chicken", memory_type: "semantic", tags: ["pets"] },
   { content: "Standup happens at 9:30 on Tuesdays in the Denver office", memory_type: "semantic", tags: ["team", "schedule"] },
@@ -587,6 +569,52 @@ const GRAPH_SEEDS: Array<{ content: string; memory_type: string; tags: string[] 
   { content: "The staging environment runs in eu-west-1 behind a feature flag", memory_type: "semantic", tags: ["infra"] },
   { content: "The design system pairs an emerald accent with dark zinc surfaces", memory_type: "semantic", tags: ["design"] },
 ];
+const GRAPH_SEED_TEXTS = new Set(GRAPH_SEEDS.map((s) => s.content));
+
+// The relations of one memory, remembered for a short while: every visitor asks
+// for the same graph, and the links of a settled memory rarely change. Links of a
+// new memory are written a moment after it, so those are looked up again.
+const HOOD_SETTLED_MS = 60_000;
+const HOOD_NEW_MS = 2_000;
+const HOOD_PARALLEL = 10;
+const hoods = new Map<string, { at: number; edges: ExploreEdge[] }>();
+
+async function relationsOf(nodes: GraphNode[], secrets: Secrets): Promise<ExploreEdge[]> {
+  const now = Date.now();
+  for (const [id, h] of hoods) if (now - h.at > RETENTION_HOURS * 3_600_000) hoods.delete(id);
+  const due = nodes.filter((n) => {
+    const known = hoods.get(n.id);
+    const isNew = now - n.created_at / 1000 < 120_000;
+    return !known || now - known.at > (isNew ? HOOD_NEW_MS : HOOD_SETTLED_MS);
+  });
+  const next = async (): Promise<void> => {
+    for (let n = due.pop(); n; n = due.pop()) {
+      try {
+        const hood = (await mentedbRestGet(
+          secrets,
+          `/api/graph/neighborhood?id=${encodeURIComponent(n.id)}&depth=1`
+        )) as { edges?: ExploreEdge[] };
+        hoods.set(n.id, {
+          at: now,
+          edges: (hood.edges ?? []).map(({ source, target, type, weight }) => ({ source, target, type, weight })),
+        });
+      } catch (err) {
+        console.error("reading the relations of a memory failed:", err);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: HOOD_PARALLEL }, next));
+
+  // Only links between memories of this space, so nothing of another shows.
+  const ids = new Set(nodes.map((n) => n.id));
+  const edges = new Map<string, ExploreEdge>();
+  for (const n of nodes) {
+    for (const e of hoods.get(n.id)?.edges ?? []) {
+      if (ids.has(e.source) && ids.has(e.target)) edges.set(`${e.source}|${e.target}|${e.type}`, e);
+    }
+  }
+  return [...edges.values()];
+}
 
 async function handleExplore(
   body: { session_id?: string; text?: string; turn_id?: number; conversation_id?: string },
@@ -602,6 +630,7 @@ async function handleExplore(
 
   const agentId = agentIdFor(session_id);
   const project = `demo-${session_id}`;
+  const conversation = conversationFor(session_id, body.conversation_id);
 
   // 1. Run the text through the real pipeline in one engine call: recall now,
   // extraction, contradiction detection and storage behind the answer.
@@ -618,7 +647,7 @@ async function handleExplore(
         turn_id: body.turn_id ?? 1,
         project_context: project,
         agent_id: agentId,
-        session_id: conversationFor(session_id, body.conversation_id),
+        session_id: conversation,
       })) as typeof turn;
     } catch (err) {
       console.error("explore process_turn failed:", err);
@@ -637,16 +666,7 @@ async function handleExplore(
     const listed = (await mentedbRestGet(
       secrets,
       `/api/memories?agent_id=${agentId}&exclude_tag=turn&limit=100`
-    )) as {
-      memories?: Array<{
-        memory_id?: string;
-        id?: string;
-        content?: string;
-        memory_type?: string;
-        tags?: string[];
-        health?: number;
-      }>;
-    };
+    )) as { memories?: Array<ListedMemory & { id?: string }> };
     const raw = Array.isArray(listed.memories) ? listed.memories : [];
     const seen = new Set<string>();
     const out: GraphNode[] = [];
@@ -660,11 +680,17 @@ async function handleExplore(
         memory_type: m.memory_type ?? "semantic",
         tags: Array.isArray(m.tags) ? m.tags : [],
         health: m.health,
+        created_at: Number(m.created_at) || 0,
+        example: GRAPH_SEED_TEXTS.has(m.content ?? ""),
+        yours: m.provenance ? m.provenance.session_id === conversation : null,
       });
     }
     return out;
   };
   let nodes: GraphNode[] = [];
+  // Whether the list is what the engine holds now. A failed read must never look
+  // like an empty graph.
+  let listed = false;
   try {
     nodes = await listNodes();
     if (nodes.length === 0 && (!text || !text.trim())) {
@@ -679,8 +705,12 @@ async function handleExplore(
       });
       nodes = await listNodes();
     }
+    listed = true;
   } catch (err) {
     console.error("explore memory list failed:", err);
+    if (!text?.trim()) {
+      return respond(502, { error: "The shared graph could not be read. Please try again." });
+    }
   }
   const nodeIds = new Set(nodes.map((n) => n.id));
   const byContent = new Map(nodes.map((n) => [n.content.trim(), n.id]));
@@ -715,41 +745,16 @@ async function handleExplore(
         content: r.content,
         memory_type: r.memory_type,
         tags: [],
+        created_at: 0,
+        example: false,
+        yours: false,
       });
     }
   }
 
-  // 4. Typed edges around the memories this turn touched. Depth 1 per focus
-  // node, a handful of parallel lookups, edges filtered to this session's
-  // nodes so nothing leaks across sessions.
-  const focusIds = recalled.map((r) => r.id).filter((id): id is string => !!id && nodeIds.has(id));
-  // Fetch-only load (no turn): sample a random rotation of nodes so repeated
-  // polls progressively discover the whole space's edges instead of always
-  // fetching the same few neighborhoods. The client accumulates edges, so
-  // coverage converges within a few polls.
-  const sample = [...nodes]
-    .sort(() => Math.random() - 0.5)
-    .slice(0, 8)
-    .map((n) => n.id);
-  const uniqueFocus = [
-    ...new Set(focusIds.length > 0 ? [...focusIds, ...sample] : sample),
-  ].slice(0, 8);
-  const edgeKey = (e: ExploreEdge) => `${e.source}|${e.target}|${e.type}`;
-  const edges = new Map<string, ExploreEdge>();
-  await Promise.allSettled(
-    uniqueFocus.map(async (id) => {
-      const hood = (await mentedbRestGet(
-        secrets,
-        `/api/graph/neighborhood?id=${encodeURIComponent(id)}&depth=1`
-      )) as { edges?: Array<{ source: string; target: string; type: string; weight: number }> };
-      for (const e of hood.edges ?? []) {
-        if (nodeIds.has(e.source) && nodeIds.has(e.target)) {
-          const edge: ExploreEdge = { source: e.source, target: e.target, type: e.type, weight: e.weight };
-          edges.set(edgeKey(edge), edge);
-        }
-      }
-    })
-  );
+  // 4. The relations the engine recorded between these memories, with its own
+  // types and scores. Nothing is added from the wording.
+  const relations = relationsOf(nodes, secrets);
 
   // 5. A short grounded reply, so visitors see the brain AND the voice. Uses
   // the recalled memories as context; degrades to null if the model is down.
@@ -789,43 +794,12 @@ async function handleExplore(
     }
   }
 
-  // Similarity edges: the engine's typed edges accumulate asynchronously and
-  // sparsely, so on their own most memories would look like orphans. Compute
-  // honest lexical-similarity links (jaccard over significant tokens, top 3
-  // per node) so every memory visibly maps to its kin; typed engine edges
-  // take precedence on the same pair.
-  const pairKey = (a: string, b: string) => (a < b ? `${a}~${b}` : `${b}~${a}`);
-  const typedPairs = new Set([...edges.values()].map((e) => pairKey(e.source, e.target)));
-  const tokenSets = nodes.map((n) => ({ id: n.id, tokens: significantTokens(n.content) }));
-  const candidates: Array<{ a: string; b: string; sim: number }> = [];
-  for (let i = 0; i < tokenSets.length; i++) {
-    for (let j = i + 1; j < tokenSets.length; j++) {
-      const A = tokenSets[i];
-      const B = tokenSets[j];
-      if (!A.tokens.size || !B.tokens.size) continue;
-      const sim = jaccard(A.tokens, B.tokens);
-      if (sim >= 0.22 && !typedPairs.has(pairKey(A.id, B.id))) {
-        candidates.push({ a: A.id, b: B.id, sim });
-      }
-    }
-  }
-  candidates.sort((x, y) => y.sim - x.sim);
-  const perNode = new Map<string, number>();
-  for (const c of candidates) {
-    const ca = perNode.get(c.a) ?? 0;
-    const cb = perNode.get(c.b) ?? 0;
-    if (ca >= 3 || cb >= 3) continue;
-    perNode.set(c.a, ca + 1);
-    perNode.set(c.b, cb + 1);
-    const edge: ExploreEdge = { source: c.a, target: c.b, type: "similar", weight: c.sim };
-    edges.set(edgeKey(edge), edge);
-  }
-
   return respond(200, {
     recalled,
     response,
     nodes,
-    edges: [...edges.values()],
+    edges: await relations,
+    listed,
   });
 }
 
@@ -1041,7 +1015,7 @@ async function handlePeopleAsk(
 
   // Whose memory each one is comes from the account's own list, not from the
   // fact that it was returned.
-  const [answer, listed] = await Promise.all([
+  const [{ text: answer }, listed] = await Promise.all([
     callBedrock(system, [{ role: "user", content: message }]),
     received.length
       ? (mentedbRestGet(secrets, `/api/memories?agent_id=${agentId}&limit=100`) as Promise<{
@@ -1055,7 +1029,7 @@ async function handlePeopleAsk(
   );
 
   return respond(200, {
-    response: answer.text,
+    response: answer,
     model: BEDROCK_MODEL_DISPLAY,
     memories: received.map((m) => {
       const owner = m.id ? ownerOf.get(m.id) : undefined;
@@ -1191,12 +1165,8 @@ async function runDemoCleanup(secrets: Secrets): Promise<number> {
 // ---------------------------------------------------------------------------
 
 const AGENT_FILE_SOURCE_TAG = "source:agent-file-demo";
-
-const AGENT_FILE_PRESETS: Record<string, { file_tokens: number; agent_key: string }> = {
-  codex: { file_tokens: 5600, agent_key: "af-preset:codex" },
-  kiali: { file_tokens: 17500, agent_key: "af-preset:kiali" },
-  temporal: { file_tokens: 2100, agent_key: "af-preset:temporal" },
-};
+const AGENT_FILE_MIN = 200;
+const AGENT_FILE_MAX = 200_000;
 
 function jsonResult(statusCode: number, body: unknown): LambdaResponse {
   return { statusCode, headers: {}, body: JSON.stringify(body) };
@@ -1209,12 +1179,12 @@ async function handleAgentFileIngest(
 ): Promise<LambdaResponse> {
   const sessionId = typeof req.session_id === "string" ? req.session_id : "";
   const content = typeof req.content === "string" ? req.content : "";
-  if (!sessionId || content.trim().length < 200) {
+  if (!sessionId || content.trim().length < AGENT_FILE_MIN) {
     return jsonResult(400, {
       error: "session_id and an agent file of at least 200 characters are required",
     });
   }
-  if (content.length > 200_000) {
+  if (content.length > AGENT_FILE_MAX) {
     return jsonResult(400, { error: "File too large for the demo, the limit is 200 KB." });
   }
   // Parsing a pasted file runs an LLM over the whole thing, so it gets a
@@ -1251,57 +1221,115 @@ async function handleAgentFileStatus(
   return jsonResult(200, status ?? { status: "unknown" });
 }
 
-async function handleAgentFileAsk(
-  req: { session_id?: unknown; prompt?: unknown; preset?: unknown; file_tokens?: unknown },
-  secrets: Secrets
-): Promise<LambdaResponse> {
-  const sessionId = typeof req.session_id === "string" ? req.session_id : "";
-  const prompt = typeof req.prompt === "string" ? req.prompt.trim() : "";
-  if (!sessionId || prompt.length < 4 || prompt.length > 600) {
-    return jsonResult(400, { error: "session_id and a prompt of 4 to 600 characters are required" });
-  }
-  const presetKey = typeof req.preset === "string" ? req.preset : "";
-  const preset = AGENT_FILE_PRESETS[presetKey];
-  const agentId = preset
-    ? agentIdFor(preset.agent_key)
-    : agentIdFor(`af:${sessionId}`);
+// Every question is answered twice by the same model with the same instructions
+// and task: once with the whole file, once with only the rules memory delivers.
+const AGENT_FILE_ASKS_PER_HOUR = 30;
+// The function has 60 seconds; one slow side must not take the other with it.
+const AGENT_FILE_SIDE_MS = 50_000;
 
+interface AgentFileRule {
+  content: string;
+  type: string;
+  reason: string;
+}
+
+async function agentFileRules(agentId: string, task: string, secrets: Secrets): Promise<AgentFileRule[]> {
   const ctx = (await mentedbToolCall(secrets, "get_injection_context", {
-    query: prompt,
+    query: task,
     agent_id: agentId,
     max_items: 8,
   })) as { memories?: Array<Record<string, unknown>> };
+  // Only the rules that came from the ingested file; the demo account's
+  // unrelated shared memories never show up here. Two stored copies of a rule
+  // are one rule.
+  return dedupeByContent(
+    (ctx.memories ?? [])
+      .filter((m) => Array.isArray(m.tags) && (m.tags as string[]).includes(AGENT_FILE_SOURCE_TAG))
+      .map((m) => ({
+        content: String(m.content ?? ""),
+        type: String(m.memory_type ?? m.type ?? "semantic"),
+        reason: String(m.reason ?? "relevant"),
+      }))
+  );
+}
 
-  // Receipts are only the rules that came from the ingested file; the demo
-  // account's unrelated shared seeds never show up here.
-  const rules = (ctx.memories ?? [])
-    .filter((m) => Array.isArray(m.tags) && (m.tags as string[]).includes(AGENT_FILE_SOURCE_TAG))
-    .map((m) => ({
-      content: String(m.content ?? ""),
-      type: String(m.memory_type ?? m.type ?? "semantic"),
-      reason: String(m.reason ?? "relevant"),
-      score: typeof m.score === "number" ? m.score : undefined,
-    }))
-    .filter((r) => r.content);
+async function agentFileAnswer(repository: string, rules: string, task: string) {
+  const started = Date.now();
+  const reply = await callBedrock(agentFilePrompt(repository, rules), [{ role: "user", content: task }]);
+  return {
+    answer: reply.text,
+    input_tokens: reply.inputTokens,
+    output_tokens: reply.outputTokens,
+    cost_usd:
+      (reply.inputTokens * PRICE_PER_MILLION.input + reply.outputTokens * PRICE_PER_MILLION.output) / 1e6,
+    model_seconds: (Date.now() - started) / 1000,
+  };
+}
 
-  const memTokens = rules.reduce((s, r) => s + Math.max(1, Math.ceil(r.content.length / 4)), 0);
-  const fileTokens = preset
-    ? preset.file_tokens
-    : Math.min(Math.max(Math.round(Number(req.file_tokens) || 0), 0), 128_000);
+/** One side's result, or a plain word that it failed. The log gets the kind of
+ *  the error only: the text of a pasted file must never end up there. */
+async function agentFileSide<T>(name: string, work: Promise<T>): Promise<T | { error: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), AGENT_FILE_SIDE_MS);
+      }),
+    ]);
+  } catch (err) {
+    console.error(`agent file answer failed (${name}):`, err instanceof Error ? err.name : "unknown");
+    return { error: "This answer did not come through. Please try again." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-  const system =
-    "You are a coding agent working in this repository. Follow the repository " +
-    "rules below exactly where they apply. Be concise: produce the artifact or " +
-    "answer asked for, nothing else.\n\nRepository rules:\n" +
-    rules.map((r) => `- ${r.content}`).join("\n");
-  const { text: answer } = await callBedrock(system, [{ role: "user", content: prompt }]);
+async function handleAgentFileAsk(
+  req: { session_id?: unknown; prompt?: unknown; preset?: unknown; file?: unknown },
+  secrets: Secrets,
+  ip: string
+): Promise<LambdaResponse> {
+  const sessionId = typeof req.session_id === "string" ? req.session_id : "";
+  const task = typeof req.prompt === "string" ? req.prompt.trim() : "";
+  if (!sessionId || task.length < 4 || task.length > 600) {
+    return jsonResult(400, { error: "session_id and a prompt of 4 to 600 characters are required" });
+  }
+  const presetKey = typeof req.preset === "string" ? req.preset : "";
+  const preset = Object.hasOwn(AGENT_FILE_PRESETS, presetKey) ? AGENT_FILE_PRESETS[presetKey] : undefined;
+  // A pasted file is not kept here. The page sends it again with each question.
+  const file = preset ? preset.text : typeof req.file === "string" ? req.file : "";
+  if (file.trim().length < AGENT_FILE_MIN || file.length > AGENT_FILE_MAX) {
+    return jsonResult(400, { error: "Pick one of the files, or paste your own of 200 characters to 200 KB." });
+  }
+  if (!(await checkRateLimit(ip, "af-ask", AGENT_FILE_ASKS_PER_HOUR))) {
+    return jsonResult(429, {
+      error: `You have reached the limit of ${AGENT_FILE_ASKS_PER_HOUR} comparisons an hour. Please try again later.`,
+    });
+  }
+  const agentId = agentIdFor(preset ? preset.agent_key : `af:${sessionId}`);
+  const repository = preset?.repository ?? "";
+
+  let rules: AgentFileRule[] | null = null;
+  const withMemory = async () => {
+    const started = Date.now();
+    const found = await agentFileRules(agentId, task, secrets);
+    const memorySeconds = (Date.now() - started) / 1000;
+    rules = found;
+    const list = found.map((r) => `- ${r.content}`).join("\n") || "(none)";
+    return { ...(await agentFileAnswer(repository, list, task)), memory_seconds: memorySeconds };
+  };
+  const [whole, memory] = await Promise.all([
+    agentFileSide("whole file", agentFileAnswer(repository, file, task)),
+    agentFileSide("memory", withMemory()),
+  ]);
 
   return jsonResult(200, {
-    answer,
-    rules,
-    mem_tokens: memTokens,
-    file_tokens: fileTokens,
     model: BEDROCK_MODEL_DISPLAY,
+    price_per_million: PRICE_PER_MILLION,
+    rules,
+    whole,
+    memory,
   });
 }
 
@@ -1455,7 +1483,7 @@ export const handler = async (
     }
 
     if (method === "POST" && path === "/api/agent-file/ask") {
-      const result = await handleAgentFileAsk(body, secrets);
+      const result = await handleAgentFileAsk(body, secrets, clientIp);
       return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
     }
 
