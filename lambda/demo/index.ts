@@ -4,6 +4,7 @@ import {
 } from "@aws-sdk/client-dynamodb";
 import { AGENT_FILE_PRESETS, agentFilePrompt } from "./agentFiles";
 import { BEDROCK_MODEL_DISPLAY, PRICE_PER_MILLION, callBedrock } from "./bedrock";
+import { exploreAnswer, type Teller } from "./exploreAnswer";
 import { judgeAnswers } from "./judge";
 import { LONG_AGENT_ID, answerLongQuestion, readLongQuestion } from "./longConversation";
 import { publicRecord } from "./longRecord";
@@ -265,6 +266,12 @@ function dedupeByContent<T extends { content?: string }>(items: T[]): T[] {
   return out;
 }
 
+// The engine also keeps every message as it was said and recalls those too. They
+// are what somebody wrote, questions included, and not facts.
+function isPastMessage(m: { memory_type?: string }): boolean {
+  return typeName(m.memory_type) === "episodic";
+}
+
 // The same words for both sides of the chat, so only the memories differ.
 const CHAT_STYLE = [
   "You are a helpful assistant in a chat.",
@@ -272,6 +279,7 @@ const CHAT_STYLE = [
   "When the user only tells you something, confirm it in one or two sentences and add at most one remark that matters for them.",
   "No general tips nobody asked for, no closing phrases, no headings, and no code unless the user asks for code.",
   "Do not invent facts about the user. Do not say that something was done which nobody told you.",
+  "When you do not know something about the user, say so in plain words, and never write a placeholder for it.",
 ];
 
 /** What was recalled, for a prompt: one line each, with the time it was learned. */
@@ -328,7 +336,9 @@ async function handleChat(
       return respond(502, { error: "The memory service did not answer. Please try again." });
     }
 
-    memoriesUsed = dedupeByContent(Array.isArray(turnResult.context) ? turnResult.context : []);
+    memoriesUsed = dedupeByContent(Array.isArray(turnResult.context) ? turnResult.context : []).filter(
+      (m) => !isPastMessage(m)
+    );
     // The platform answers first and stores behind the answer, so what this turn
     // saves or replaces is not in here; the page reads it from /api/memories.
     systemPrompt = [
@@ -336,7 +346,8 @@ async function handleChat(
       "You remember this user from earlier conversations. What you remember is below, with the time it was learned.",
       "Use what bears on the message, and name it, so the answer fits this user and not anybody.",
       "When the user asks what to use or do, start from what they already have and what went wrong for them before.",
-      "If two memories disagree, the one learned later holds. If the message corrects a memory, the message holds.",
+      "What the user says in this conversation is newer than every memory below. Where the two differ, go by the conversation alone and leave the memory out.",
+      "If two memories disagree, the one learned later holds.",
       "Never say that you remember something that is neither below nor in this conversation.",
       '"The user" in a memory is the person you are talking to.',
       "",
@@ -574,49 +585,10 @@ async function relationsOf(nodes: GraphNode[], secrets: Secrets): Promise<Explor
 }
 
 /** Everybody writes into this graph, so the answer has to know whose fact it is. */
-function whoSaid(node: GraphNode | undefined): string {
-  if (node?.example) return "example fact of this demo";
-  if (node?.yours) return "said by this visitor";
-  return node?.yours === false ? "said by another visitor" : "it is not known who said it";
-}
-
-async function exploreAnswer(
-  message: string,
-  facts: Array<{ content: string; by: string }>
-): Promise<{ answer: string; used: number[] | null }> {
-  const { text } = await callBedrock(
-    [
-      "You answer for a memory that many visitors share. Below are the facts it recalled for this message, with who said them.",
-      "If the visitor tells you something, confirm it in one plain sentence. If a fact below is about the same thing, say how the two go together.",
-      "If the visitor asks something, answer from the facts below and nothing else, with their exact names, numbers and dates.",
-      "Name every fact below that answers the question, not only the first one.",
-      "The visitor asks about themself with I, my or our. A fact another visitor said is not theirs, and an example fact is about the example team: use it if it fits, and say whose it is.",
-      "If no fact below answers the question, say in one sentence that this memory does not hold it. Never guess.",
-      "At most two short sentences, in plain words, without markdown.",
-      "",
-      'Answer with JSON only: {"answer":"your sentences","used":[numbers of the facts your answer rests on]}',
-      "",
-      "Facts:",
-      facts.map((f, i) => `${i + 1}. ${f.content} (${f.by})`).join("\n") || "(none)",
-    ].join("\n"),
-    [{ role: "user", content: message }],
-    300,
-    0
-  );
-  const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
-  try {
-    const said = JSON.parse(json) as { answer?: unknown; used?: unknown };
-    if (typeof said.answer !== "string" || !said.answer.trim()) throw new Error("no answer in it");
-    const used = (Array.isArray(said.used) ? said.used : [])
-      .map((n) => Number(n) - 1)
-      .filter((i) => Number.isInteger(i) && i >= 0 && i < facts.length);
-    return { answer: said.answer.trim().slice(0, 400), used };
-  } catch {
-    // Plain words instead of JSON are still an answer; which facts it used is not known.
-    const plain = text.replace(/[{}"]/g, "").trim();
-    if (!plain) throw new Error("the model said nothing");
-    return { answer: plain.slice(0, 400), used: null };
-  }
+function whoSaid(node: GraphNode | undefined): Teller {
+  if (node?.example) return "example";
+  if (node?.yours) return "visitor";
+  return node?.yours === false ? "other" : "unknown";
 }
 
 async function handleExplore(
@@ -728,7 +700,7 @@ async function handleExplore(
       content: string;
       memory_type?: string;
     }>
-  );
+  ).filter((m) => !isPastMessage(m));
   const recalled = recalledRaw.map((m) => ({
     content: m.content,
     memory_type: typeName(m.memory_type ?? "semantic"),
@@ -736,10 +708,9 @@ async function handleExplore(
   }));
   // Recall reaches shared/global memories that live outside this space's
   // listing; add them as real nodes so the graph can highlight what the
-  // engine actually recalled instead of silently dropping it. Past messages
-  // stay out: they are what was said, not facts.
+  // engine actually recalled instead of silently dropping it.
   for (const r of recalled) {
-    if (r.id && r.memory_type !== "episodic" && !nodeIds.has(r.id)) {
+    if (r.id && !nodeIds.has(r.id)) {
       nodeIds.add(r.id);
       nodes.push({
         id: r.id,
@@ -979,7 +950,7 @@ async function handlePeopleAsk(
     console.error("people process_turn failed:", err);
     return respond(502, { error: "The memory service did not answer. Please try again." });
   }
-  const received = Array.isArray(turn.context) ? turn.context : [];
+  const received = (Array.isArray(turn.context) ? turn.context : []).filter((m) => !isPastMessage(m));
 
   const system = [
     `You are an assistant that several people talk to. Right now you are talking to ${PEOPLE[person]}.`,
