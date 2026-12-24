@@ -1,15 +1,41 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Send, RefreshCw } from 'lucide-react';
+import { Brain, Send, RefreshCw } from 'lucide-react';
 import ChatPanel, { type ChatMessage } from '../components/ChatPanel';
-import MemoryFeed from '../components/MemoryFeed';
+import MemoryFeed, { type Replacement } from '../components/MemoryFeed';
 import MemoryDrawer from '../components/MemoryDrawer';
 import ScenarioPlayer from '../components/ScenarioPlayer';
 import Header from '../components/Header';
-import { sendChat, resetSession, seedPersona, type Memory } from '../lib/api';
+import { sendChat, getMemories, resetSession, seedPersona, type ChatResponse, type Memory } from '../lib/api';
+import { watchMemories, type SaveState } from '../lib/watchMemories';
 import { personaScenarios } from '../data/scenarios';
+
+function errorText(err: unknown): string {
+  return err instanceof Error && err.message ? err.message : 'Something went wrong. Please try again.';
+}
+
+interface Feed {
+  recalled: ChatResponse['memories_used'];
+  saveState: SaveState;
+  saved: Memory[];
+  replaced: Replacement[];
+  interference: NonNullable<ChatResponse['interference']>;
+  streamAlerts: NonNullable<ChatResponse['stream_alerts']>;
+}
+
+const EMPTY_FEED: Feed = {
+  recalled: [],
+  saveState: 'idle',
+  saved: [],
+  replaced: [],
+  interference: [],
+  streamAlerts: [],
+};
 
 export default function Chat() {
   const [sessionId, setSessionId] = useState(() => crypto.randomUUID());
+  // The memories belong to the session; each "New Session" in the chat is a new
+  // conversation of the same user.
+  const [conversationId, setConversationId] = useState<string>(() => crypto.randomUUID());
   const [mode, setMode] = useState<'free' | 'guided'>('guided');
   const [selectedPersona, setSelectedPersona] = useState('developer');
   const [scenarioStep, setScenarioStep] = useState(0);
@@ -21,48 +47,93 @@ export default function Chat() {
   // Track which session we're in (1-based). Session breaks increment this.
   const [sessionNumber, setSessionNumber] = useState(1);
 
-
-  // Cognitive feed state
-  const [memoriesUsed, setMemoriesUsed] = useState<Array<{ content: string; relevance: number; type: string; is_new?: boolean; from_cache?: boolean; health?: number; scope?: string; tags?: string[] }>>([]);
-  const [memoriesStored, setMemoriesStored] = useState<Array<{ content: string; type: string }>>([]);
-  const [contradiction, setContradiction] = useState<{ old: string; new: string } | null>(null);
-  const [painWarnings, setPainWarnings] = useState<Array<{ signal_id?: string; description?: string; intensity?: number }>>([]);
-  const [proactiveRecalls, setProactiveRecalls] = useState<Array<{ trigger: string; reason: string; memories: Array<{ summary: string }> }>>([]);
-  const [detectedActions, setDetectedActions] = useState<Array<{ type: string; detail: string }>>([]);
-  const [interference, setInterference] = useState<Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }>>([]);
-  const [streamAlerts, setStreamAlerts] = useState<Array<{ kind: string; ai_said?: string; stored?: string; summary?: string; old?: string; new?: string }>>([]);
-  const [totalMemories, setTotalMemories] = useState(0);
-  const [avgHealth, setAvgHealth] = useState(0);
+  const [feed, setFeed] = useState<Feed>(EMPTY_FEED);
   const [modelName, setModelName] = useState<string>('Amazon Nova Lite');
 
   const [input, setInput] = useState('');
-  const [turnCount, setTurnCount] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  // Seeded memories for the memory bank drawer
-  const [seededMemories, setSeededMemories] = useState<Memory[]>([]);
+  // What the engine holds for this session. `knownRef` is the same list for the
+  // callbacks, so the next look can tell which facts are new.
+  const [memories, setMemories] = useState<Memory[]>([]);
+  const knownRef = useRef<Memory[]>([]);
+  const replacedIdsRef = useRef(new Set<string>());
+  const [seededCount, setSeededCount] = useState(0);
+  const [seedError, setSeedError] = useState('');
+  const [seeding, setSeeding] = useState(true);
+  // Until the example memories are in, a new fact could not be told from them.
+  const busy = isLoading || seeding;
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
 
-  // Seed persona on mount and fetch seeded memories
+  // One watch at a time: a new message, a reset or leaving the page ends it.
+  const watchRef = useRef<AbortController | null>(null);
+  const sessionRef = useRef<string>(sessionId);
+
+  const showMemories = useCallback((all: Memory[]) => {
+    for (const m of all) for (const old of m.replaces) replacedIdsRef.current.add(old.id);
+    const current = all.filter(m => !replacedIdsRef.current.has(m.id));
+    knownRef.current = all;
+    setMemories(current);
+  }, []);
+
+  const loadPersona = useCallback(async (session: string, persona: string) => {
+    sessionRef.current = session;
+    watchRef.current?.abort();
+    replacedIdsRef.current = new Set();
+    knownRef.current = [];
+    setMemories([]);
+    setSeededCount(0);
+    setSeedError('');
+    setSeeding(persona !== 'fresh');
+    if (persona === 'fresh') return;
+    try {
+      await seedPersona(session, persona);
+      const mems = await getMemories(session);
+      if (sessionRef.current !== session) return;
+      showMemories(mems);
+      setSeededCount(mems.length);
+    } catch (err) {
+      if (sessionRef.current !== session) return;
+      setSeedError(err instanceof Error ? err.message : 'The example memories could not be loaded.');
+      throw err;
+    } finally {
+      if (sessionRef.current === session) setSeeding(false);
+    }
+  }, [showMemories]);
+
+  // Seed the first persona on mount
   useEffect(() => {
-    (async () => {
-      let mems: Memory[] = [];
-      if (selectedPersona !== 'fresh') {
-        mems = await seedPersona(sessionId, selectedPersona).catch(() => [] as Memory[]);
-      }
-      setSeededMemories(mems);
-      setTotalMemories(mems.length);
-      if (mems.length > 0) {
-        setAvgHealth(mems.reduce((sum, m) => sum + m.health, 0) / mems.length);
-      }
-    })();
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    loadPersona(sessionId, selectedPersona).catch(() => {});
+    return () => watchRef.current?.abort();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Update memory stats after each turn (increment from chat activity)
-  useEffect(() => {
-    // Count newly stored memories from the latest turn
-    setTotalMemories(prev => prev + memoriesStored.length);
-  }, [memoriesStored]);
+  const watchForSaved = useCallback(async (session: string) => {
+    watchRef.current?.abort();
+    const controller = new AbortController();
+    watchRef.current = controller;
+    const known = knownRef.current;
+    setFeed(prev => ({ ...prev, saveState: 'saving' }));
+    try {
+      const saveState = await watchMemories({
+        sessionId: session,
+        known,
+        signal: controller.signal,
+        onChange: ({ memories: all, added }) => {
+          showMemories(all);
+          setFeed(prev => ({
+            ...prev,
+            saved: added,
+            replaced: added.flatMap(m => m.replaces.map(old => ({ old, next: m.content }))),
+          }));
+        },
+      });
+      setFeed(prev => ({ ...prev, saveState }));
+    } catch {
+      // Ended by the next message, a reset or leaving the page.
+    }
+  }, [showMemories]);
 
   // Get only messages from the current session (after the last session break)
   const getCurrentSessionHistory = useCallback(() => {
@@ -81,7 +152,8 @@ export default function Chat() {
   }, [messages]);
 
   const sendMessage = useCallback(async (text: string) => {
-    if (!text.trim()) return;
+    if (!text.trim() || busy) return;
+    watchRef.current?.abort();
 
     const userMsg: ChatMessage = { role: 'user', content: text.trim() };
     setMessages(prev => [...prev, userMsg]);
@@ -90,31 +162,36 @@ export default function Chat() {
 
     const history = [...getCurrentSessionHistory(), { role: 'user' as const, content: text.trim() }];
 
+    let answered = false;
     try {
       // Fire main (with_memory) request + counterfactual (without_memory) in parallel
       const [mainResult, counterfactualResult] = await Promise.allSettled([
-        sendChat({ messages: history, session_id: sessionId, mode: 'with_memory' }),
+        sendChat({ messages: history, session_id: sessionId, conversation_id: conversationId, mode: 'with_memory' }),
         // Counterfactual: only the current message, no history, no memory
-        sendChat({ messages: [{ role: 'user', content: text.trim() }], session_id: sessionId, mode: 'without_memory' }),
+        sendChat({ messages: [{ role: 'user', content: text.trim() }], session_id: sessionId, conversation_id: conversationId, mode: 'without_memory' }),
       ]);
+
+      // The visitor started over while this was on its way.
+      if (sessionRef.current !== sessionId) return;
 
       let assistantContent = '';
       let counterfactual: string | undefined;
 
       if (mainResult.status === 'fulfilled') {
         const r = mainResult.value;
+        answered = true;
         assistantContent = r.response ?? '';
-        setMemoriesUsed(r.memories_used || []);
-        setMemoriesStored(r.memories_stored || []);
-        setContradiction(r.contradiction_detected || null);
-        setPainWarnings(r.pain_warnings || []);
-        setProactiveRecalls(r.proactive_recalls || []);
-        setDetectedActions(r.detected_actions || []);
-        setInterference(r.interference || []);
-        setStreamAlerts(r.stream_alerts || []);
+        setFeed({
+          ...EMPTY_FEED,
+          recalled: r.memories_used || [],
+          interference: r.interference || [],
+          streamAlerts: r.stream_alerts || [],
+        });
+        void watchForSaved(sessionId);
         if (r.model) setModelName(r.model);
       } else {
-        assistantContent = 'Something went wrong — please try again.';
+        setFeed(EMPTY_FEED);
+        assistantContent = errorText(mainResult.reason);
       }
 
       if (counterfactualResult.status === 'fulfilled') {
@@ -127,26 +204,24 @@ export default function Chat() {
           role: 'assistant',
           content: assistantContent,
           memoriesUsed: mainResult.status === 'fulfilled' ? (mainResult.value.memories_used ?? []) : [],
-          contradictionDetected: mainResult.status === 'fulfilled' ? mainResult.value.contradiction_detected : undefined,
           counterfactual,
         },
       ]);
     } catch (err) {
-      setMessages(prev => [...prev, { role: 'assistant', content: 'Something went wrong — please try again.' }]);
+      setMessages(prev => [...prev, { role: 'assistant', content: errorText(err) }]);
     }
 
     setIsLoading(false);
-    const newTurn = turnCount + 1;
-    setTurnCount(newTurn);
 
-    if (mode === 'guided') {
+    if (mode === 'guided' && answered) {
       setScenarioStep(prev => prev + 1);
     }
-  }, [getCurrentSessionHistory, sessionId, turnCount, mode]);
+  }, [getCurrentSessionHistory, sessionId, conversationId, mode, busy, watchForSaved]);
 
   const handleSessionBreak = useCallback(() => {
     const newSessionNum = sessionNumber + 1;
     setSessionNumber(newSessionNum);
+    setConversationId(crypto.randomUUID());
     setMessages(prev => [
       ...prev,
       { role: 'session-break', content: `Session ${newSessionNum}` },
@@ -156,64 +231,25 @@ export default function Chat() {
     }
   }, [sessionNumber, mode]);
 
-  const handleReset = useCallback(async () => {
-    // Clean up the old session server-side, then switch to a fresh session so
-    // replays never accumulate duplicate memories on the same agent scope.
+  // A fresh session each time, so replays and personas never mix and never
+  // pile up memories on the same agent.
+  const startOver = useCallback(async (persona: string) => {
     resetSession(sessionId).catch(() => {});
     const freshSession = crypto.randomUUID();
     setSessionId(freshSession);
+    setConversationId(crypto.randomUUID());
+    setSelectedPersona(persona);
     setMessages([]);
-    setMemoriesUsed([]);
-    setMemoriesStored([]);
-    setContradiction(null);
-    setPainWarnings([]);
-    setProactiveRecalls([]);
-    setDetectedActions([]);
-    setTotalMemories(0);
-    setAvgHealth(0);
-    setTurnCount(0);
+    setIsLoading(false);
+    setFeed(EMPTY_FEED);
     setScenarioStep(0);
     setSessionNumber(1);
-    setSeededMemories([]);
-    if (selectedPersona !== 'fresh') {
-      const mems = await seedPersona(freshSession, selectedPersona).catch(() => [] as Memory[]);
-      setSeededMemories(mems);
-      setTotalMemories(mems.length);
-      if (mems.length > 0) {
-        setAvgHealth(mems.reduce((sum: number, m: Memory) => sum + m.health, 0) / mems.length);
-      }
-    }
-  }, [sessionId, selectedPersona]);
+    await loadPersona(freshSession, persona);
+  }, [sessionId, loadPersona]);
 
-  const handlePersonaChange = useCallback(async (id: string) => {
-    setSelectedPersona(id);
-    setMessages([]);
-    setMemoriesUsed([]);
-    setMemoriesStored([]);
-    setContradiction(null);
-    setPainWarnings([]);
-    setProactiveRecalls([]);
-    setDetectedActions([]);
-    setScenarioStep(0);
-    setTurnCount(0);
-    setSessionNumber(1);
-    setSeededMemories([]);
-    // Fresh session per persona so switching never mixes or accumulates scopes.
-    resetSession(sessionId).catch(() => {});
-    const freshSession = crypto.randomUUID();
-    setSessionId(freshSession);
-    if (id !== 'fresh') {
-      const mems = await seedPersona(freshSession, id).catch(() => [] as Memory[]);
-      setSeededMemories(mems);
-      setTotalMemories(mems.length);
-      if (mems.length > 0) {
-        setAvgHealth(mems.reduce((sum, m) => sum + m.health, 0) / mems.length);
-      }
-    } else {
-      setTotalMemories(0);
-      setAvgHealth(0);
-    }
-  }, [sessionId]);
+  const handleReset = useCallback(() => {
+    startOver(selectedPersona).catch(() => {});
+  }, [startOver, selectedPersona]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -231,39 +267,46 @@ export default function Chat() {
   const personaLabel = personaLabels[selectedPersona] ?? selectedPersona;
 
   return (
-    <div className="flex flex-col h-screen overflow-hidden">
+    <div className="flex flex-col min-h-screen lg:h-screen lg:overflow-hidden">
       <Header
-        sessionId={sessionId}
         selectedPersona={selectedPersona}
-        onSelectPersona={handlePersonaChange}
+        onSelectPersona={startOver}
         mode={mode}
         onToggleMode={() => setMode(m => (m === 'free' ? 'guided' : 'free'))}
         onReset={handleReset}
       />
 
       {/* Seeded memory banner */}
-      {seededMemories.length > 0 && (
+      {seedError && (
+        <div role="alert" className="shrink-0 mx-3 mt-2 flex items-center gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-300">
+          {seedError}
+          <button onClick={handleReset} className="ml-auto font-medium underline underline-offset-2 hover:text-red-200 cursor-pointer">
+            Try again
+          </button>
+        </div>
+      )}
+      {seededCount > 0 && (
         <div className="shrink-0 mx-3 mt-2 flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500/8 border border-emerald-500/20">
-          <span className="text-emerald-400 text-xs">🧠</span>
+          <Brain size={14} className="text-emerald-400 shrink-0" />
           <span className="text-xs text-zinc-300">
-            <span className="font-medium text-emerald-400">{seededMemories.length} memories</span> pre-loaded for the <span className="font-medium text-emerald-300">{personaLabel}</span> persona
+            The <span className="font-medium text-emerald-300">{personaLabel}</span> persona starts with <span className="font-medium text-emerald-400">{seededCount} example memories</span>
           </span>
           <button
             onClick={() => setDrawerOpen(true)}
-            className="ml-auto text-[11px] font-medium text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer underline underline-offset-2"
+            className="ml-auto shrink-0 text-[11px] font-medium text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer underline underline-offset-2"
           >
-            View Memory Bank →
+            View memory bank
           </button>
         </div>
       )}
 
       {/* Main content area */}
-      <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-3 p-3">
-        {/* Chat panel — single */}
-        <div className="flex-1 min-h-0">
+      <div className="lg:flex-1 lg:min-h-0 flex flex-col lg:flex-row gap-3 p-3">
+        {/* Chat panel */}
+        <div className="h-[65vh] lg:h-auto lg:flex-1 lg:min-h-0">
           <ChatPanel
             title="MenteDB Demo"
-            subtitle="Same message, two AI responses — see the difference memory makes"
+            subtitle="The same message to the same model, once without memory and once with it"
             messages={messages}
             isLoading={isLoading}
             accentColor="emerald"
@@ -273,32 +316,25 @@ export default function Chat() {
         </div>
 
         {/* Memory feed sidebar */}
-        <div className="w-full lg:w-72 xl:w-80 shrink-0 h-48 lg:h-auto">
+        <div className="w-full lg:w-72 xl:w-80 shrink-0 h-72 lg:h-auto">
           <MemoryFeed
-            memoriesUsed={memoriesUsed}
-            memoriesStored={memoriesStored}
-            contradiction={contradiction}
-            painWarnings={painWarnings}
-            proactiveRecalls={proactiveRecalls}
-            detectedActions={detectedActions}
-            interference={interference}
-            streamAlerts={streamAlerts}
-            totalMemories={totalMemories}
-            avgHealth={avgHealth}
+            {...feed}
+            totalMemories={memories.length}
+            avgHealth={memories.length ? memories.reduce((sum, m) => sum + m.health, 0) / memories.length : 0}
             onViewMemories={() => setDrawerOpen(true)}
           />
         </div>
       </div>
 
       {/* Bottom controls */}
-      <div className="shrink-0 p-3 space-y-3 border-t border-zinc-800">
+      <div className="sticky bottom-0 z-10 lg:static shrink-0 p-3 space-y-3 border-t border-zinc-800 bg-zinc-950">
         {mode === 'guided' && (
           <ScenarioPlayer
             scenario={scenario}
             currentStep={scenarioStep}
             onSendStep={sendMessage}
             onSessionBreak={handleSessionBreak}
-            isLoading={isLoading}
+            isLoading={busy}
           />
         )}
 
@@ -306,9 +342,10 @@ export default function Chat() {
           <button
             type="button"
             onClick={handleSessionBreak}
-            disabled={isLoading || messages.length === 0}
+            disabled={busy || messages.length === 0}
             className="px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-400 text-sm font-medium hover:bg-amber-500/20 transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1.5 shrink-0"
-            title="Start a new session — clears chat history but memories persist"
+            title="Start a new session: the chat is cleared, the memories stay"
+            aria-label="New session"
           >
             <RefreshCw size={13} />
             <span className="hidden sm:inline">New Session</span>
@@ -316,15 +353,17 @@ export default function Chat() {
           <input
             ref={inputRef}
             type="text"
+            aria-label="Your message"
+            maxLength={600}
             value={input}
             onChange={e => setInput(e.target.value)}
-            placeholder={mode === 'guided' ? "Use the scenario player above, or type your own message..." : "Type a message..."}
-            disabled={isLoading}
+            placeholder={seeding ? 'Loading the example memories' : mode === 'guided' ? "Send the step above, or type your own message" : "Type a message"}
+            disabled={busy}
             className="flex-1 px-4 py-2.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-emerald-500/50 disabled:opacity-50"
           />
           <button
             type="submit"
-            disabled={isLoading || !input.trim()}
+            disabled={busy || !input.trim()}
             className="px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center gap-2"
           >
             <Send size={14} />
@@ -335,9 +374,8 @@ export default function Chat() {
 
       <MemoryDrawer
         open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        memories={seededMemories}
-        personaLabel={personaLabel}
+        onClose={closeDrawer}
+        memories={memories}
       />
     </div>
   );

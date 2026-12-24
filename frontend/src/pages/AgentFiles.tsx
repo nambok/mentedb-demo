@@ -53,6 +53,17 @@ const PRESETS: Preset[] = [
   },
 ]
 
+/** Why the engine picked a rule, in a visitor's words. */
+const REASONS: Record<string, string> = {
+  relevant: 'fits the task',
+  mode_rule: 'for this activity',
+  situation: 'for this situation',
+  pinned: 'always',
+}
+
+// Large files take a minute or two; past this nothing more is coming.
+const INGEST_TIMEOUT_MS = 5 * 60 * 1000
+
 const NUM = new Intl.NumberFormat('en-US')
 
 function Meter({
@@ -80,7 +91,7 @@ function Meter({
       <div className="h-3 w-full overflow-hidden rounded-full bg-zinc-800/80">
         <div
           className={`h-full rounded-full ${tone === 'memory' ? 'bg-emerald-500' : 'bg-zinc-500'}`}
-          style={{ width: `${width}%` }}
+          style={{ width: `${Math.min(width, 100)}%` }}
         />
       </div>
     </div>
@@ -128,17 +139,23 @@ export default function AgentFiles() {
     try {
       const { job_id, file_tokens } = await ingestAgentFile(sessionId, pasted)
       setPastedTokens(file_tokens)
+      const started = Date.now()
+      const stop = () => {
+        if (pollRef.current) clearInterval(pollRef.current)
+        setIngesting(false)
+      }
       pollRef.current = setInterval(async () => {
-        const st = await agentFileStatus(job_id)
-        if (st.status === 'done') {
-          if (pollRef.current) clearInterval(pollRef.current)
+        const st = await agentFileStatus(job_id).catch(() => null)
+        if (st?.status === 'done') {
+          stop()
           setIngestReport(st.report ?? null)
           setPastedReady(true)
-          setIngesting(false)
-        } else if (st.status === 'failed') {
-          if (pollRef.current) clearInterval(pollRef.current)
-          setIngestError(st.report?.error || 'Parsing failed, try another file.')
-          setIngesting(false)
+        } else if (st?.status === 'failed') {
+          stop()
+          setIngestError('This file could not be parsed. Please try another one.')
+        } else if (Date.now() - started > INGEST_TIMEOUT_MS) {
+          stop()
+          setIngestError('Parsing took too long. Please try again or pick a preset.')
         }
       }, 2500)
     } catch (err) {
@@ -169,8 +186,8 @@ export default function AgentFiles() {
 
   const savings =
     result && result.mem_tokens > 0 && result.file_tokens > 0
-      ? (result.file_tokens / result.mem_tokens).toFixed(1)
-      : null
+      ? result.file_tokens / result.mem_tokens
+      : 0
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
@@ -213,13 +230,14 @@ export default function AgentFiles() {
         {/* Step 1: source */}
         <section className="mt-8 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-500">
-            1 · Choose the instruction file
+            1. Choose the instruction file
           </h2>
           <div className="mt-4 grid gap-3 sm:grid-cols-3">
             {PRESETS.map((p) => (
               <button
                 key={p.key}
                 onClick={() => choosePreset(p)}
+                aria-pressed={preset?.key === p.key}
                 className={`rounded-xl border p-4 text-left transition-colors ${
                   preset?.key === p.key
                     ? 'border-emerald-500/60 bg-emerald-500/10'
@@ -238,11 +256,12 @@ export default function AgentFiles() {
           <div className="mt-4">
             <textarea
               value={pasted}
+              aria-label="Your own agent file"
               onChange={(e) => {
                 setPasted(e.target.value)
                 setPastedReady(false)
               }}
-              placeholder="…or paste your own CLAUDE.md / AGENTS.md / .cursorrules here (up to 200 KB)"
+              placeholder="Or paste your own CLAUDE.md / AGENTS.md / .cursorrules here (up to 200 KB)"
               rows={4}
               className="w-full resize-y rounded-xl border border-zinc-800 bg-zinc-950/80 p-3 text-sm text-zinc-200 placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
             />
@@ -252,7 +271,7 @@ export default function AgentFiles() {
                 disabled={ingesting || pasted.trim().length < 200}
                 className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-zinc-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
-                {ingesting ? 'Parsing in the background…' : 'Ingest my file'}
+                {ingesting ? 'Parsing in the background' : 'Ingest my file'}
               </button>
               {ingesting && (
                 <span className="text-xs text-zinc-500">
@@ -262,11 +281,10 @@ export default function AgentFiles() {
               {pastedReady && ingestReport && (
                 <span className="text-xs text-emerald-400">
                   {NUM.format(ingestReport.stored ?? 0)} memories stored,{' '}
-                  {NUM.format(ingestReport.trigger_tagged ?? 0)} action triggers, 0 pinned to
-                  every prompt
+                  {NUM.format(ingestReport.trigger_tagged ?? 0)} of them tied to an activity
                 </span>
               )}
-              {ingestError && <span className="text-xs text-red-400">{ingestError}</span>}
+              {ingestError && <span role="alert" className="text-xs text-red-400">{ingestError}</span>}
             </div>
           </div>
         </section>
@@ -274,7 +292,7 @@ export default function AgentFiles() {
         {/* Step 2: ask */}
         <section className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-500">
-            2 · Give the agent a task
+            2. Give the agent a task
           </h2>
           {preset && (
             <div className="mt-3 flex flex-wrap gap-2">
@@ -298,6 +316,8 @@ export default function AgentFiles() {
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && ask()}
+              aria-label="Task for the agent"
+              maxLength={600}
               placeholder="Describe a task in this repository's world"
               className="w-full rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
             />
@@ -306,7 +326,7 @@ export default function AgentFiles() {
               disabled={asking || !sourceReady || prompt.trim().length < 4}
               className="shrink-0 rounded-xl bg-emerald-500 px-5 py-2 text-sm font-medium text-zinc-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {asking ? 'Working…' : 'Ask'}
+              {asking ? 'Working' : 'Ask'}
             </button>
           </div>
           {!sourceReady && (
@@ -314,7 +334,7 @@ export default function AgentFiles() {
               Pick a preset above or ingest your own file first.
             </p>
           )}
-          {askError && <p className="mt-2 text-xs text-red-400">{askError}</p>}
+          {askError && <p role="alert" className="mt-2 text-xs text-red-400">{askError}</p>}
         </section>
 
         {/* Results */}
@@ -337,10 +357,15 @@ export default function AgentFiles() {
                 tone="memory"
               />
             </div>
-            {savings && (
+            {savings > 0 && savings < 1.05 && (
+              <p className="mt-3 text-sm text-zinc-400">
+                This file is so short that carrying it whole costs no more. Memory pays off
+                with bigger files.
+              </p>
+            )}
+            {savings >= 1.05 && (
               <p className="mt-3 text-sm text-emerald-400">
-                {savings}x fewer instruction tokens on this turn, and the cost stays flat no
-                matter how big the file grows.
+                {savings.toFixed(1)}x fewer instruction tokens on this turn than carrying the whole file.
               </p>
             )}
 
@@ -349,8 +374,7 @@ export default function AgentFiles() {
             </h3>
             {result.rules.length === 0 ? (
               <p className="mt-2 text-sm text-zinc-500">
-                No file rules were relevant to this task, so none were injected. That is the
-                point: irrelevant rules cost nothing.
+                No rule of the file fitted this task, so none was sent to the agent.
               </p>
             ) : (
               <ul className="mt-3 space-y-2">
@@ -360,7 +384,7 @@ export default function AgentFiles() {
                     className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-sm text-zinc-300"
                   >
                     <span className="mr-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] uppercase tracking-wider text-emerald-400">
-                      {r.reason}
+                      {REASONS[r.reason] ?? r.reason}
                     </span>
                     {r.content}
                   </li>

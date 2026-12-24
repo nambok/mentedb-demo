@@ -27,7 +27,7 @@ export default function ScenarioPlayer({
         <div className="flex items-center gap-2">
           <div>
             <span className="text-sm font-medium text-zinc-200">Guided Demo</span>
-            <span className="ml-2 text-xs text-zinc-500">— {scenario.description}</span>
+            <span className="ml-2 text-xs text-zinc-500">{scenario.description}</span>
           </div>
         </div>
         <span className="text-xs text-zinc-500">

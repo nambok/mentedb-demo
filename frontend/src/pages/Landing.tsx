@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { motion, useReducedMotion } from 'framer-motion'
-import { MessageSquare, Share2, ArrowRight, FileText } from 'lucide-react'
+import { MessageSquare, Share2, ArrowRight, FileText, Users } from 'lucide-react'
 
 /** Mini preview for the agent files card: a heavy document collapsing into a
  *  thin green meter, the whole pitch in one glance. */
@@ -57,7 +57,7 @@ function GithubIcon({ size = 14 }: { size?: number }) {
 }
 
 // ---------------------------------------------------------------------------
-// demo.mentedb.com index: pick between the chat demo and the graph explorer.
+// demo.mentedb.com index: pick one of the four demos.
 // Each card is a live, moving preview that wakes up on hover, not a screenshot.
 // ---------------------------------------------------------------------------
 
@@ -170,6 +170,41 @@ function MiniGraphPreview({ active }: { active: boolean }) {
   )
 }
 
+/** Two people around one agent: a line of their own each, one line for both. */
+function MiniPeoplePreview({ active }: { active: boolean }) {
+  return (
+    <div className="flex h-full flex-col justify-center gap-3 px-5" aria-hidden>
+      <div className="grid grid-cols-2 gap-3">
+        {[
+          { name: 'Maya', fact: 'allergic to peanuts', tone: 'sky' },
+          { name: 'Tom', fact: 'flies to Oslo on Friday', tone: 'violet' },
+        ].map((p) => (
+          <div
+            key={p.name}
+            className={`rounded-xl border p-3 transition-colors duration-500 ${
+              p.tone === 'sky'
+                ? `bg-sky-500/[0.06] ${active ? 'border-sky-400/50' : 'border-sky-400/20'}`
+                : `bg-violet-500/[0.06] ${active ? 'border-violet-400/50' : 'border-violet-400/20'}`
+            }`}
+          >
+            <span className={`text-[11px] font-semibold ${p.tone === 'sky' ? 'text-sky-300' : 'text-violet-300'}`}>
+              {p.name}
+            </span>
+            <p className="mt-1 text-[11px] leading-snug text-zinc-400">{p.fact}</p>
+          </div>
+        ))}
+      </div>
+      <div
+        className={`rounded-xl border bg-emerald-500/[0.06] px-3 py-2 text-center text-[11px] text-emerald-200/90 transition-colors duration-500 ${
+          active ? 'border-emerald-500/50' : 'border-emerald-500/20'
+        }`}
+      >
+        shared: team dinner on Thursday
+      </div>
+    </div>
+  )
+}
+
 function DemoCard({
   to,
   icon,
@@ -234,7 +269,7 @@ export default function Landing() {
         aria-hidden
       />
 
-      <div className="relative mx-auto flex min-h-screen max-w-4xl flex-col px-6">
+      <div className="relative mx-auto flex min-h-screen max-w-4xl flex-col px-6 xl:max-w-7xl 2xl:max-w-[1440px]">
         <header className="flex items-center justify-between py-8">
           <a href="https://mentedb.com" className="flex items-center gap-2 text-sm font-semibold">
             <Logo size={22} />
@@ -260,8 +295,8 @@ export default function Landing() {
             <h1 className="text-3xl font-bold tracking-tight sm:text-4xl">
               Watch an AI actually remember
             </h1>
-            <p className="mx-auto mt-3 max-w-md text-zinc-400">
-              Three ways to see MenteDB think. All run on the real engine, live.
+            <p className="mx-auto mt-3 max-w-md text-balance text-zinc-400">
+              Four ways to see MenteDB think. All run on the real engine, live.
             </p>
           </motion.div>
 
@@ -269,13 +304,13 @@ export default function Landing() {
             initial={{ opacity: 0, y: 18 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6, delay: 0.12, ease: [0.16, 1, 0.3, 1] }}
-            className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3"
+            className="grid gap-6 sm:grid-cols-2 xl:grid-cols-4"
           >
             <DemoCard
               to="/chat"
               icon={<MessageSquare size={19} />}
               title="Memory Chat"
-              blurb="Talk to an assistant that remembers you across sessions, corrects itself, and shows every memory it uses."
+              blurb="Talk to an assistant that remembers you across sessions, and see every memory it receives."
               preview={(active) => <MiniChatPreview active={active} />}
             />
             <DemoCard
@@ -292,6 +327,13 @@ export default function Landing() {
               blurb="Ingest a real AGENTS.md once, give the agent a task, and watch only the governing rules arrive instead of the whole file."
               preview={(active) => <MiniFilePreview active={active} />}
             />
+            <DemoCard
+              to="/two-people"
+              icon={<Users size={19} />}
+              title="Two People, One Agent"
+              blurb="Two people talk to the same agent. Each gets their own memories back, never the other's, and both know what is shared."
+              preview={(active) => <MiniPeoplePreview active={active} />}
+            />
           </motion.div>
         </main>
 
@@ -304,7 +346,7 @@ export default function Landing() {
           >
             Built on the open-source MenteDB engine <ArrowRight size={12} />
           </a>
-          <span>Demo memories reset nightly.</span>
+          <span>Demo memories are kept for about 3 hours.</span>
         </footer>
       </div>
     </div>

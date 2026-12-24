@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom';
 import { RotateCcw, ExternalLink, Target, MessageSquare } from 'lucide-react';
 
 function GithubIcon({ size = 14 }: { size?: number }) {
@@ -10,16 +11,14 @@ function GithubIcon({ size = 14 }: { size?: number }) {
 import PersonaSelector from './PersonaSelector';
 
 interface HeaderProps {
-  sessionId: string;
   selectedPersona: string;
-  onSelectPersona: (id: string) => void;
+  onSelectPersona: (id: string) => Promise<void>;
   mode: 'free' | 'guided';
   onToggleMode: () => void;
   onReset: () => void;
 }
 
 export default function Header({
-  sessionId,
   selectedPersona,
   onSelectPersona,
   mode,
@@ -30,11 +29,10 @@ export default function Header({
     <header className="bg-zinc-900 border-b border-zinc-800 px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
       <div className="flex items-center gap-3">
         <h1 className="text-base font-bold bg-gradient-to-r from-emerald-400 to-emerald-300 bg-clip-text text-transparent whitespace-nowrap">
-          MenteDB Demo
+          <Link to="/" aria-label="MenteDB Demo, all demos">MenteDB Demo</Link>
         </h1>
 
         <PersonaSelector
-          sessionId={sessionId}
           selected={selectedPersona}
           onSelect={onSelectPersona}
         />
@@ -55,6 +53,7 @@ export default function Header({
 
         <button
           onClick={onReset}
+          aria-label="Reset"
           className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
         >
           <RotateCcw size={13} />
@@ -63,9 +62,10 @@ export default function Header({
 
         <a
           href="https://github.com/nambok/mentedb-demo"
+          aria-label="GitHub"
           target="_blank"
           rel="noopener noreferrer"
-          className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
+          className="hidden sm:flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
         >
           <GithubIcon size={14} />
           <span className="hidden sm:inline">GitHub</span>
@@ -73,9 +73,10 @@ export default function Header({
 
         <a
           href="https://mentedb.com"
+          aria-label="mentedb.com"
           target="_blank"
           rel="noopener noreferrer"
-          className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
+          className="hidden sm:flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-400 hover:text-zinc-200 transition-colors cursor-pointer"
         >
           <ExternalLink size={13} />
           <span className="hidden sm:inline">mentedb.com</span>

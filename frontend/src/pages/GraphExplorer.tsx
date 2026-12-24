@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import ForceGraph2D from 'react-force-graph-2d'
 import type { ForceGraphMethods, NodeObject, LinkObject } from 'react-force-graph-2d'
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
-import { ArrowLeft, CornerDownLeft, AlertTriangle, Users, Crosshair } from 'lucide-react'
+import { ArrowLeft, CornerDownLeft, AlertTriangle, ExternalLink, Users, Crosshair } from 'lucide-react'
 import { explore, type ExploreResponse } from '../lib/api'
 
 // ---------------------------------------------------------------------------
@@ -14,7 +14,7 @@ import { explore, type ExploreResponse } from '../lib/api'
 // Other visitors' memories arrive live through the same ambient poll.
 // ---------------------------------------------------------------------------
 
-// Everyone explores the same space; the platform's nightly cleanup resets it.
+// Everyone explores the same space; a cleanup removes memories after 3 hours.
 const SHARED_SESSION = 'graph-shared-v1'
 
 type Stage = 'boot' | 'idle' | 'tokenize' | 'extract' | 'recall' | 'consolidate'
@@ -115,7 +115,7 @@ export default function GraphExplorer() {
   const [input, setInput] = useState('')
   const [tokens, setTokens] = useState<string[]>([])
   const [error, setError] = useState<string | null>(null)
-  const [contradiction, setContradiction] = useState<{ old: string; new: string } | null>(null)
+  const [contradiction, setContradiction] = useState<{ old: string; new: string; replaced: boolean } | null>(null)
   const [arrivals, setArrivals] = useState(0)
   const [answer, setAnswer] = useState<string | null>(null)
   const [suggestions, setSuggestions] = useState<string[]>(() => pickSuggestions())
@@ -125,6 +125,7 @@ export default function GraphExplorer() {
   } | null>(null)
   const busyRef = useRef(false)
   const turnRef = useRef(1)
+  const [conversationId] = useState<string>(() => crypto.randomUUID())
   const submitTokenRef = useRef(0)
   const fontReadyRef = useRef(false)
   const didFitRef = useRef(false)
@@ -371,6 +372,7 @@ export default function GraphExplorer() {
   }, [mergeGraph])
 
   // Ambient live poll: other explorers' memories drift in while you watch.
+  // Every look counts against the hourly limit of the visitor, so not too often.
   // Paused while your own turn is animating or consolidating, so the two poll
   // loops never overlap.
   useEffect(() => {
@@ -395,7 +397,7 @@ export default function GraphExplorer() {
       } catch {
         /* ambient polls fail silently */
       }
-    }, 6000)
+    }, 15000)
     return () => clearInterval(id)
   }, [mergeGraph, stage])
 
@@ -432,11 +434,17 @@ export default function GraphExplorer() {
               const freshId = paintRef.current.fresh.has(s) ? s : paintRef.current.fresh.has(t) ? t : null
               if (!freshId) continue
               const oldId = freshId === s ? t : s
+              // Two facts of the same message are no old and new.
+              if (paintRef.current.fresh.has(oldId)) continue
               const oldNode = byId.get(oldId)
               if (oldNode) {
                 paintRef.current.contradicted.add(oldId)
                 paintRef.current.pulses.set(oldId, performance.now())
-                setContradiction({ old: oldNode.content, new: byId.get(freshId)?.content ?? '' })
+                setContradiction({
+                  old: oldNode.content,
+                  new: byId.get(freshId)?.content ?? '',
+                  replaced: l.type === 'supersedes',
+                })
                 setTimeout(() => setContradiction(null), 8000)
               }
             }
@@ -487,7 +495,7 @@ export default function GraphExplorer() {
         // Tokenize on screen while the engine call runs underneath.
         setTokens(text.split(/\s+/).slice(0, 24))
         setStage('tokenize')
-        const pending = explore(SHARED_SESSION, text, ++turnRef.current)
+        const pending = explore(SHARED_SESSION, text, ++turnRef.current, conversationId)
         await delay(reduced ? 80 : 850)
         setStage('extract')
 
@@ -501,19 +509,6 @@ export default function GraphExplorer() {
           return
         }
         setTokens([])
-        if (res.contradiction) {
-          setContradiction(res.contradiction)
-          setTimeout(() => setContradiction(null), 8000)
-          // Mark the overturned memory ON the canvas: red, pulsing, until the
-          // next turn. The alert card explains; the graph shows.
-          const oldText = res.contradiction.old.trim()
-          for (const n of dataRef.current.nodes) {
-            if (n.content.trim() === oldText || n.content.trim().startsWith(oldText.slice(0, 80))) {
-              paint.contradicted.add(n.id)
-              paint.pulses.set(n.id, performance.now())
-            }
-          }
-        }
         if (res.response) setAnswer(res.response)
         setSuggestions(pickSuggestions())
         removeQueryNode()
@@ -587,7 +582,7 @@ export default function GraphExplorer() {
         setBusy(false)
       }
     },
-    [reduced, size, mergeGraph, removeQueryNode, frame, settleThen, watchConsolidation],
+    [reduced, size, mergeGraph, removeQueryNode, frame, settleThen, watchConsolidation, recomputeDegrees, conversationId],
   )
 
   // --- canvas painting ---
@@ -846,7 +841,7 @@ export default function GraphExplorer() {
         <div className="flex items-center gap-3 text-xs text-zinc-500">
           <span className="hidden items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/70 px-3 py-1.5 backdrop-blur sm:flex">
             <Users size={12} className="text-emerald-400" />
-            One shared graph, resets nightly
+            One shared graph, memories stay about 3 hours
           </span>
           <a
             href="https://github.com/nambok/mentedb"
@@ -854,7 +849,7 @@ export default function GraphExplorer() {
             rel="noopener noreferrer"
             className="transition-colors hover:text-emerald-400"
           >
-            Engine ↗
+            Engine <ExternalLink size={12} className="inline" aria-hidden />
           </a>
         </div>
       </header>
@@ -869,10 +864,10 @@ export default function GraphExplorer() {
             className="absolute left-1/2 top-16 w-full max-w-md -translate-x-1/2 rounded-xl border border-red-500/25 bg-zinc-950/90 p-3 backdrop-blur"
           >
             <div className="mb-1 flex items-center gap-1.5 text-xs font-semibold text-red-400">
-              <AlertTriangle size={13} /> Contradiction detected and resolved
+              <AlertTriangle size={13} /> {contradiction.replaced ? 'An older memory was replaced' : 'Two memories disagree'}
             </div>
             <p className="text-[11px] leading-relaxed text-zinc-400">
-              <span className="line-through opacity-60">{truncate(contradiction.old, 90)}</span>
+              <span className={contradiction.replaced ? 'line-through opacity-60' : ''}>{truncate(contradiction.old, 90)}</span>
               <br />
               <span className="text-zinc-200">{truncate(contradiction.new, 90)}</span>
             </p>
@@ -1018,7 +1013,7 @@ export default function GraphExplorer() {
           )}
         </AnimatePresence>
 
-        {error && <p className="text-xs text-red-400">{error}</p>}
+        {error && <p role="alert" className="text-xs text-red-400">{error}</p>}
 
         <AnimatePresence>
           {answer && (
@@ -1049,6 +1044,7 @@ export default function GraphExplorer() {
               value={input}
               onChange={(e) => setInput(e.target.value)}
               maxLength={600}
+              aria-label="Tell the graph something"
               placeholder="Tell the graph something. Watch it remember."
               className="flex-1 bg-transparent text-sm text-zinc-100 placeholder-zinc-500 outline-none"
             />

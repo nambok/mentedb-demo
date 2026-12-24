@@ -4,6 +4,8 @@ export interface ChatRequest {
   messages: Array<{ role: 'user' | 'assistant'; content: string }>;
   session_id: string;
   mode: 'with_memory' | 'without_memory';
+  /** One per conversation, so the engine can tell when a new one starts. */
+  conversation_id: string;
 }
 
 export interface ChatResponse {
@@ -11,19 +13,16 @@ export interface ChatResponse {
   model: string;
   memories_used: Array<{
     content: string;
-    relevance: number;
+    relevance: number | null;
     type: string;
     is_new?: boolean;
     from_cache?: boolean;
     health?: number;
     scope?: string;
+    /** Why the engine sent it, when it says so. */
+    reason?: string | null;
     tags?: string[];
   }>;
-  memories_stored: Array<{ content: string; type: string }>;
-  contradiction_detected: { old: string; new: string } | null;
-  pain_warnings?: Array<{ signal_id?: string; description?: string; intensity?: number }>;
-  proactive_recalls?: Array<{ trigger: string; reason: string; memories: Array<{ summary: string }> }>;
-  detected_actions?: Array<{ type: string; detail: string }>;
   interference?: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }>;
   stream_alerts?: Array<{ kind: string; ai_said?: string; stored?: string; summary?: string; old?: string; new?: string }>;
   turn_id: number;
@@ -35,6 +34,16 @@ export interface Memory {
   memory_type: string;
   tags: string[];
   health: number;
+  created_at: number;
+  /** Whose memory it is in the "Two people" demo, null when it is shared. */
+  person: string | null;
+  /** Earlier facts this one replaced, as the engine recorded it. */
+  replaces: Array<{ id: string; content: string }>;
+}
+
+async function readError(res: Response, fallback: string): Promise<Error> {
+  const body = await res.json().catch(() => null);
+  return new Error(body?.error || fallback);
 }
 
 export async function sendChat(req: ChatRequest): Promise<ChatResponse> {
@@ -44,8 +53,7 @@ export async function sendChat(req: ChatRequest): Promise<ChatResponse> {
     body: JSON.stringify(req),
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: 'Chat failed' }));
-    throw new Error(err.error || `HTTP ${res.status}`);
+    throw await readError(res, 'Something went wrong. Please try again.');
   }
   return res.json();
 }
@@ -58,22 +66,65 @@ export async function resetSession(sessionId: string): Promise<void> {
   });
 }
 
-export async function seedPersona(sessionId: string, persona: string): Promise<Memory[]> {
+export async function seedPersona(sessionId: string, persona: string): Promise<void> {
   const res = await fetch(`${BASE}/api/seed`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_id: sessionId, persona }),
   });
-  if (!res.ok) return [];
+  if (!res.ok) throw await readError(res, 'The example memories could not be loaded.');
+}
+
+/** The facts of this session, newest first. With `after`, facts newer than that
+ *  also say which earlier ones they replaced. */
+export async function getMemories(
+  sessionId: string,
+  opts: { after?: number; signal?: AbortSignal } = {}
+): Promise<Memory[]> {
+  const params = new URLSearchParams({ session_id: sessionId, limit: '100' });
+  if (opts.after !== undefined) params.set('after', String(opts.after));
+  const res = await fetch(`${BASE}/api/memories?${params}`, { signal: opts.signal });
+  if (!res.ok) throw await readError(res, 'The memories could not be read.');
   const data = await res.json();
   return data.memories || [];
 }
 
-export async function getMemories(sessionId: string): Promise<Memory[]> {
-  const res = await fetch(`${BASE}/api/memories?session_id=${sessionId}`);
-  if (!res.ok) return [];
-  const data = await res.json();
-  return data.memories || [];
+// --- Two people, one agent ---
+
+export type PersonId = 'maya' | 'tom';
+
+export interface ReceivedMemory {
+  id: string | null;
+  content: string;
+  type: string;
+  reason?: string | null;
+  owner: PersonId | 'shared' | null;
+}
+
+export interface PeopleAnswer {
+  response: string;
+  model: string;
+  memories: ReceivedMemory[];
+}
+
+export async function askAs(sessionId: string, person: PersonId, message: string): Promise<PeopleAnswer> {
+  const res = await fetch(`${BASE}/api/people/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId, person, message }),
+  });
+  if (!res.ok) throw await readError(res, 'Something went wrong. Please try again.');
+  return res.json();
+}
+
+export async function shareFact(sessionId: string): Promise<{ content: string }> {
+  const res = await fetch(`${BASE}/api/people/share`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+  if (!res.ok) throw await readError(res, 'The shared fact could not be saved.');
+  return res.json();
 }
 
 // --- Graph explorer ---
@@ -94,22 +145,24 @@ export interface GraphEdgeT {
 }
 
 export interface ExploreResponse {
-  stored: Array<{ content: string; memory_type: string; id: string | null }>;
   recalled: Array<{ content: string; relevance: number; id: string | null; memory_type?: string }>;
-  contradiction: { old: string; new: string } | null;
-  interference: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }>;
   response?: string | null;
   nodes: GraphNodeT[];
   edges: GraphEdgeT[];
 }
 
 /** Run arbitrary text through the real engine: extract, store, relate, recall.
- *  Returns the turn's results plus the session's full graph afterward. */
-export async function explore(sessionId: string, text: string, turnId: number): Promise<ExploreResponse> {
+ *  Returns what was recalled plus the session's full graph afterward. */
+export async function explore(
+  sessionId: string,
+  text: string,
+  turnId: number,
+  conversationId?: string
+): Promise<ExploreResponse> {
   const res = await fetch(`${BASE}/api/explore`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session_id: sessionId, text, turn_id: turnId }),
+    body: JSON.stringify({ session_id: sessionId, text, turn_id: turnId, conversation_id: conversationId }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Explore failed' }));

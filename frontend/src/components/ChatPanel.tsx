@@ -1,14 +1,13 @@
 import { useRef, useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { ChevronDown, ChevronUp, Zap, BookMarked, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronUp, BookMarked, RefreshCw } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 export interface ChatMessage {
   role: 'user' | 'assistant' | 'session-break';
   content: string;
-  memoriesUsed?: Array<{ content: string; relevance: number; type: string }>;
-  contradictionDetected?: { old: string; new: string } | null;
+  memoriesUsed?: Array<{ content: string; relevance: number | null; type: string }>;
   counterfactual?: string;
 }
 
@@ -85,10 +84,10 @@ export default function ChatPanel({
         )}
       </div>
 
-      <div ref={scrollRef} className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0">
+      <div ref={scrollRef} role="log" aria-label="Conversation" aria-busy={isLoading} tabIndex={0} className="flex-1 overflow-y-auto p-4 space-y-4 min-h-0">
         {messages.length === 0 && (
-          <div className="flex items-center justify-center h-full text-zinc-600 text-sm">
-            Send a message to start...
+          <div className="flex items-center justify-center h-full text-zinc-500 text-sm">
+            Send a message to start
           </div>
         )}
 
@@ -109,7 +108,7 @@ export default function ChatPanel({
         })}
 
         {isLoading && (
-          <div className="flex gap-3">
+          <div role="status" aria-label="Waiting for both answers" className="flex gap-3">
             <div className="flex-1 rounded-lg bg-zinc-800/50 border border-zinc-700/50 px-4 py-3">
               <div className="flex gap-1">
                 <span className="w-2 h-2 bg-zinc-600 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
@@ -159,7 +158,7 @@ function SessionBreakDivider() {
       <div className="flex-1 h-px bg-gradient-to-r from-transparent via-amber-500/40 to-transparent" />
       <div className="flex items-center gap-2 px-4 py-2 rounded-full bg-amber-500/10 border border-amber-500/30">
         <RefreshCw size={13} className="text-amber-400" />
-        <span className="text-xs font-semibold text-amber-300">New Session — chat history cleared, memories persist</span>
+        <span className="text-xs font-semibold text-amber-300">New session. The chat is cleared, the memories stay</span>
       </div>
       <div className="flex-1 h-px bg-gradient-to-r from-transparent via-amber-500/40 to-transparent" />
     </motion.div>
@@ -184,30 +183,24 @@ function ComparisonCard({
       transition={{ duration: 0.25 }}
       className="space-y-2"
     >
-      {/* Contradiction badge */}
-      {message.contradictionDetected && (
-        <div className="flex items-center gap-2 text-xs bg-amber-500/10 border border-amber-500/30 rounded-lg px-3 py-1.5 text-amber-400">
-          <Zap size={14} />
-          <span>Contradiction: "{message.contradictionDetected.old}" → "{message.contradictionDetected.new}"</span>
-        </div>
-      )}
-
       {/* Memories recalled badge */}
       {message.memoriesUsed && message.memoriesUsed.length > 0 && (
         <>
           <button
             onClick={() => setMemoriesExpanded(!memoriesExpanded)}
+            aria-expanded={memoriesExpanded}
             className="flex items-center gap-1.5 text-xs text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer"
           >
             <BookMarked size={12} />
-            <span>{message.memoriesUsed.length} memories recalled</span>
+            <span>{message.memoriesUsed.length} {message.memoriesUsed.length === 1 ? 'memory' : 'memories'} recalled</span>
             {memoriesExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
           </button>
           {memoriesExpanded && (
             <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} className="space-y-1 overflow-hidden">
               {message.memoriesUsed.map((m, j) => (
                 <div key={j} className="text-xs bg-emerald-500/5 border border-emerald-500/20 rounded px-2 py-1 text-emerald-300/80">
-                  📌 {(m.content ?? '').slice(0, 80)}… <span className="text-emerald-500/60">[{(m.relevance ?? 0).toFixed(2)}]</span>
+                  {(m.content ?? '').length > 80 ? `${m.content.slice(0, 80)}...` : m.content}
+                  {m.relevance != null && <span className="ml-1 text-emerald-500/80">[{m.relevance.toFixed(2)}]</span>}
                 </div>
               ))}
             </motion.div>
@@ -216,7 +209,7 @@ function ComparisonCard({
       )}
 
       {/* Side-by-side response comparison */}
-      <div className="grid grid-cols-2 gap-2">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
         {/* Without MenteDB */}
         <div className="rounded-lg border border-zinc-700/60 bg-zinc-800/60 overflow-hidden">
           <div className="px-3 py-1.5 border-b border-zinc-700/40 bg-zinc-800/80 flex items-center gap-1.5">
@@ -229,7 +222,7 @@ function ComparisonCard({
                 <ReactMarkdown remarkPlugins={[remarkGfm]}>{withoutMemory}</ReactMarkdown>
               </div>
             ) : (
-              <span className="text-zinc-600 italic text-xs">Loading...</span>
+              <span className="text-zinc-500 italic text-xs">No answer came back.</span>
             )}
           </div>
         </div>

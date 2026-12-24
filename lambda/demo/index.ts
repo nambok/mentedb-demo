@@ -20,10 +20,17 @@ interface ChatRequest {
   messages: Array<{ role: "user" | "assistant"; content: string }>;
   session_id: string;
   mode: "with_memory" | "without_memory";
+  conversation_id?: string;
 }
 
 interface ResetRequest {
   session_id: string;
+}
+
+interface PeopleAskRequest {
+  session_id?: unknown;
+  person?: unknown;
+  message?: unknown;
 }
 
 interface SeedRequest {
@@ -32,6 +39,7 @@ interface SeedRequest {
 }
 
 interface MemoryContext {
+  id?: string;
   content: string;
   relevance_score?: number;
   memory_type?: string;
@@ -41,6 +49,7 @@ interface MemoryContext {
   same_project?: boolean;
   health?: number;
   scope?: string;
+  reason?: string;
 }
 
 interface LambdaFunctionUrlEvent {
@@ -201,11 +210,9 @@ async function checkRateLimit(
 
 import { createHash } from "crypto";
 
-// Deterministic agent id per demo session: with agent scoped retrieval on
-// the platform, each browser session only recalls its own memories plus
-// shared ones, so visitors stop seeing each other's test data.
-function agentIdFor(sessionId: string): string {
-  const h = createHash("sha1").update(`mentedb-demo:${sessionId}`).digest("hex");
+// The same name always gives the same id.
+function uuidFrom(name: string): string {
+  const h = createHash("sha1").update(`mentedb-demo:${name}`).digest("hex");
   return [
     h.slice(0, 8),
     h.slice(8, 12),
@@ -213,6 +220,51 @@ function agentIdFor(sessionId: string): string {
     ((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, "0") + h.slice(18, 20),
     h.slice(20, 32),
   ].join("-");
+}
+
+// Deterministic agent id per demo session: with agent scoped retrieval on
+// the platform, each browser session only recalls its own memories plus
+// shared ones, so visitors stop seeing each other's test data.
+function agentIdFor(sessionId: string): string {
+  return uuidFrom(sessionId);
+}
+
+// The two people of the "Two people, one agent" demo. Both talk to the agent of
+// their browser session; each has a user id of their own within it.
+const PEOPLE = { maya: "Maya", tom: "Tom" } as const;
+type Person = keyof typeof PEOPLE;
+
+function isPerson(value: unknown): value is Person {
+  return typeof value === "string" && Object.hasOwn(PEOPLE, value);
+}
+
+// The engine knows a conversation by its session_id: a new one starts with what
+// matters most about the user and what was done last. The browser session stays
+// the owner of the memories, whatever conversation they come from.
+function conversationFor(sessionId: string, conversationId: unknown): string {
+  return validSession(conversationId) ? `demo-${sessionId}-${conversationId}` : `demo-${sessionId}`;
+}
+
+function validSession(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9-]{8,64}$/.test(value);
+}
+
+function userIdFor(sessionId: string, person: Person): string {
+  return uuidFrom(`${sessionId}:user:${person}`);
+}
+
+// Raw turns and the example requests a standing rule is found by are working
+// material of the engine, not facts about anybody.
+function isWorkingMaterial(tags: string[] | undefined): boolean {
+  return (tags ?? []).some(
+    (t) => t === "turn" || t === "conversation-turn" || t.startsWith("mode-exemplar")
+  );
+}
+
+// process_turn names types the way the engine does ("AntiPattern"), the memory
+// list the way the API does ("anti_pattern"). The page knows only the latter.
+function typeName(type: string | undefined): string {
+  return (type ?? "unknown").replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
 }
 
 async function mentedbToolCall(
@@ -358,28 +410,6 @@ function jaccard(a: Set<string>, b: Set<string>): number {
   return inter / (a.size + b.size - inter);
 }
 
-// Collapse near-duplicate facts (paraphrases) that exact-content dedupe misses,
-// by significant-token overlap. Keeps the first of each near-duplicate cluster
-// so the feed shows one memory per fact instead of five phrasings of it.
-function dedupeSimilar<T extends { content?: string; summary?: string }>(
-  items: T[],
-  threshold = 0.5
-): T[] {
-  const kept: Array<{ item: T; tokens: Set<string> }> = [];
-  for (const item of items) {
-    const tokens = significantTokens(item.content ?? item.summary ?? "");
-    if (!tokens.size) {
-      kept.push({ item, tokens });
-      continue;
-    }
-    if (kept.some((k) => k.tokens.size > 0 && jaccard(k.tokens, tokens) >= threshold)) {
-      continue;
-    }
-    kept.push({ item, tokens });
-  }
-  return kept.map((k) => k.item);
-}
-
 async function handleChat(
   body: ChatRequest,
   secrets: Secrets
@@ -395,29 +425,16 @@ async function handleChat(
   const turnId = messages.filter((m) => m.role === "user").length;
 
   let memoriesUsed: MemoryContext[] = [];
-  let memoriesStored: Array<{ content: string; memory_type?: string; type?: string }> = [];
-  let contradictionDetected: { old: string; new: string } | null = null;
-  let painWarnings: Array<{ signal_id?: string; description?: string; intensity?: number }> = [];
-  let proactiveRecalls: Array<{ trigger: string; reason: string; memories: Array<{ summary: string }> }> = [];
-  let detectedActions: Array<{ type: string; detail: string }> = [];
   let interference: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }> = [];
   let streamAlerts: Array<{ kind: string; ai_said?: string; stored?: string; summary?: string; old?: string; new?: string }> = [];
   let systemPrompt: string;
 
   if (mode === "with_memory") {
-    // 1. Call process_turn to recall + store — gracefully degrade if MenteDB is down
+    // 1. Call process_turn to recall + store, gracefully degrade if MenteDB is down
     let turnResult: {
       context?: MemoryContext[];
-      contradictions?: number;
-      contradiction_details?: Array<{ old_content: string; new_content: string }>;
-      pain_warnings?: Array<{ signal_id?: string; description?: string; intensity?: number }>;
-      memories_stored?: Array<{ content: string; memory_type: string }>;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      proactive_recalls?: Array<any>;
-      detected_actions?: Array<{ type: string; detail: string }>;
       interference?: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }>;
       stream_alerts?: Array<{ kind: string; ai_said?: string; stored?: string; summary?: string; old?: string; new?: string }>;
-      stored?: number;
     } = {};
 
     // Trailing-turn pattern: this call stores the previous exchange (last
@@ -433,47 +450,20 @@ async function handleChat(
         turn_id: turnId,
         project_context: `demo-${session_id}`,
         agent_id: agentIdFor(session_id),
+        session_id: conversationFor(session_id, body.conversation_id),
       })) as typeof turnResult;
     } catch (err) {
       console.error("process_turn failed, falling back to no-memory mode:", err);
     }
 
     memoriesUsed = dedupeByContent(Array.isArray(turnResult.context) ? turnResult.context : []);
-    const contradictions = Array.isArray(turnResult.contradiction_details) ? turnResult.contradiction_details : [];
-    painWarnings = Array.isArray(turnResult.pain_warnings) ? turnResult.pain_warnings : [];
-    memoriesStored = dedupeSimilar(
-      dedupeByContent(Array.isArray(turnResult.memories_stored) ? turnResult.memories_stored : [])
-    );
-    // MenteDB returns { action_type, content, memory_id, relevance } — map to frontend shape
-    // Collapse near-duplicate recalls so the same fact is not surfaced several
-    // times, then map. The reason is a trigger label, not the fact itself, so the
-    // fact shows once as the bullet instead of twice (header + bullet).
-    const rawRecalls = dedupeSimilar(
-      Array.isArray(turnResult.proactive_recalls) ? turnResult.proactive_recalls : []
-    );
-    proactiveRecalls = rawRecalls.map((r: { action_type?: string; content?: string; memory_id?: string; relevance?: number; trigger?: string; reason?: string; memories?: Array<{ summary: string }> }) => {
-      if (r.trigger && r.reason) return r as { trigger: string; reason: string; memories: Array<{ summary: string }> };
-      const fact = (r.content ?? '').split('\n')[0].replace(/^User:\s*/, '').slice(0, 200);
-      return {
-        trigger: r.action_type ?? 'recall',
-        reason: 'Recalled for this reply',
-        memories: [{ summary: fact }],
-      };
-    });
-    detectedActions = (Array.isArray(turnResult.detected_actions) ? turnResult.detected_actions : [])
-      .filter((a) => a.type && a.type.trim().length > 0);
-    // Two cognitive signals the pipeline already returns but the demo dropped:
+    // The platform answers first and stores behind the answer, so what this turn
+    // saves or replaces is not in here; the page reads it from /api/memories.
+    // Two signals about what was recalled:
     // interference (retrieved memories that compete, with disambiguation) and
     // stream alerts (where the assistant's reply contradicts/corrects a stored fact).
     interference = Array.isArray(turnResult.interference) ? turnResult.interference : [];
     streamAlerts = Array.isArray(turnResult.stream_alerts) ? turnResult.stream_alerts : [];
-    if (contradictions.length > 0) {
-      contradictionDetected = {
-        old: contradictions[0].old_content,
-        new: contradictions[0].new_content,
-      };
-    }
-
     // 2. Build memory-augmented system prompt
     const memoriesFormatted =
       memoriesUsed.length > 0
@@ -485,18 +475,6 @@ async function handleChat(
             .join("\n")
         : "No prior memories found for this session.";
 
-    const painContext = painWarnings.length > 0
-      ? `\n\n⚠️ Pain signals:\n${painWarnings.map(p => typeof p === 'string' ? p : (p.description ?? '')).join("\n")}`
-      : "";
-
-    const proactiveContext = proactiveRecalls.length > 0
-      ? `\n\n🔮 Related context:\n${proactiveRecalls.map(r => (r.memories ?? []).map(m => m.summary).join("; ")).join("\n")}`
-      : "";
-
-    const contradictionContext = contradictionDetected
-      ? `\n\n⚡ Contradiction detected: "${contradictionDetected.old}" → "${contradictionDetected.new}". Acknowledge this change.`
-      : "";
-
     systemPrompt = [
       "You are a helpful AI assistant with persistent memory powered by MenteDB.",
       "You remember previous conversations and preferences.",
@@ -507,13 +485,10 @@ async function handleChat(
       "",
       "Recalled memories:",
       memoriesFormatted,
-      painContext,
-      proactiveContext,
-      contradictionContext,
       "",
       "Use these memories naturally in your responses.",
       "Reference relevant context without being awkward about it.",
-      "If a contradiction was detected, acknowledge the change naturally.",
+      "If the user corrects something they told you before, acknowledge the change naturally.",
     ].join("\n");
   } else {
     systemPrompt = [
@@ -537,21 +512,14 @@ async function handleChat(
     memories_used: memoriesUsed.map((m) => ({
       content: m.content ?? "",
       relevance: m.relevance_score ?? null,
-      type: m.memory_type ?? "unknown",
+      type: typeName(m.memory_type),
       is_new: m.is_new ?? false,
       from_cache: m.from_cache ?? false,
       health: m.health ?? 1,
       scope: m.scope ?? "contextual",
+      reason: m.reason ?? null,
       tags: m.tags ?? [],
     })),
-    memories_stored: memoriesStored.map((m) => ({
-      content: m.content ?? "",
-      type: m.memory_type ?? m.type ?? "unknown",
-    })),
-    contradiction_detected: contradictionDetected,
-    pain_warnings: painWarnings.map(p => typeof p === 'string' ? { description: p } : p),
-    proactive_recalls: proactiveRecalls,
-    detected_actions: detectedActions,
     interference,
     stream_alerts: streamAlerts,
     turn_id: turnId,
@@ -573,6 +541,40 @@ async function handleReset(
   return respond(200, { ok: true });
 }
 
+interface ListedMemory {
+  memory_id?: string;
+  user_id?: string;
+  agent_id?: string;
+  content?: string;
+  memory_type?: string;
+  tags?: string[];
+  health?: number;
+  created_at?: string;
+}
+
+interface Replaced {
+  id: string;
+  content: string;
+}
+
+async function replacedBy(id: string, agentId: string, secrets: Secrets): Promise<Replaced[]> {
+  const hood = (await mentedbRestGet(
+    secrets,
+    `/api/graph/neighborhood?id=${encodeURIComponent(id)}&depth=1`
+  )) as { edges?: Array<{ source: string; target: string; type: string }> };
+  const old = new Set(
+    (hood.edges ?? []).filter((e) => e.type === "supersedes" && e.source === id).map((e) => e.target)
+  );
+  if (!old.size) return [];
+  const listed = (await mentedbRestGet(
+    secrets,
+    `/api/memories?agent_id=${agentId}&limit=100`
+  )) as { memories?: ListedMemory[] };
+  return (listed.memories ?? [])
+    .filter((m) => m.memory_id && old.has(m.memory_id) && !isWorkingMaterial(m.tags))
+    .map((m) => ({ id: m.memory_id as string, content: m.content ?? "" }));
+}
+
 async function handleMemories(
   queryParams: Record<string, string | undefined> | undefined,
   secrets: Secrets
@@ -587,27 +589,57 @@ async function handleMemories(
     const cursor = queryParams?.["cursor"] ?? "";
     const search = queryParams?.["search"] ?? "";
 
+    const agentId = agentIdFor(sessionId);
     const params = new URLSearchParams();
     params.set("limit", String(limit));
     if (cursor) params.set("cursor", cursor);
     if (search) params.set("search", search);
     // Scope the feed to this browser session's memories, matching how they
     // are stored; without this the feed showed every session's memories.
-    params.set("agent_id", agentIdFor(sessionId));
+    params.set("agent_id", agentId);
+    // Facts that no longer hold are never recalled, so they are not listed.
+    params.set("only_valid", "true");
 
     const result = (await mentedbRestGet(secrets, `/api/memories?${params.toString()}`)) as {
-      memories?: Array<{ memory_id?: string; id?: string; content?: string }>;
+      memories?: ListedMemory[];
       [k: string]: unknown;
     };
-    // The engine extracts near-identical paraphrases across turns; collapse
-    // them for display so the feed reads as distinct facts. Normalize the
-    // platform's memory_id to the id the frontend keys on.
-    const raw = Array.isArray(result.memories) ? result.memories : [];
-    const memories = dedupeSimilar(
-      raw.map((m) => ({ ...m, id: m.memory_id ?? m.id })),
-      0.6
+    const owners = new Map<string, Person>(
+      (Object.keys(PEOPLE) as Person[]).map((p) => [userIdFor(sessionId, p), p])
     );
-    return respond(200, { ...result, memories });
+    const seen = new Set<string>();
+    const memories = [];
+    for (const m of Array.isArray(result.memories) ? result.memories : []) {
+      if (!m.memory_id || isWorkingMaterial(m.tags)) continue;
+      // The same words of two people are two memories.
+      const key = `${m.user_id}|${(m.content ?? "").trim().toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      memories.push({
+        id: m.memory_id,
+        content: m.content ?? "",
+        memory_type: m.memory_type ?? "semantic",
+        tags: m.tags ?? [],
+        health: m.health ?? 1,
+        created_at: Number(m.created_at) || 0,
+        person: owners.get(m.user_id ?? "") ?? null,
+        replaces: [] as Replaced[],
+      });
+    }
+
+    // With `after`, say which earlier facts the newer ones replaced. Only links
+    // the engine recorded count, nothing is guessed from the wording.
+    const after = Number(queryParams?.["after"] ?? NaN);
+    if (Number.isFinite(after)) {
+      const fresh = memories.filter((m) => m.created_at > after).slice(0, 8);
+      const freshIds = new Set(fresh.map((m) => m.id));
+      await Promise.allSettled(
+        fresh.map(async (m) => {
+          m.replaces = (await replacedBy(m.id, agentId, secrets)).filter((o) => !freshIds.has(o.id));
+        })
+      );
+    }
+    return respond(200, { memories, next_cursor: result.next_cursor ?? null });
   } catch (err) {
     console.error("Memories fetch error:", err);
     return respond(500, { error: "Failed to fetch memories" });
@@ -616,8 +648,7 @@ async function handleMemories(
 
 // ---------------------------------------------------------------------------
 // Graph explorer: one call that ingests arbitrary text through the real engine
-// and returns everything the animation needs: what was extracted and stored,
-// what was recalled, and the session's live knowledge graph (nodes + typed
+// and returns everything the animation needs: what was recalled, and the session's live knowledge graph (nodes + typed
 // edges) after the turn.
 // ---------------------------------------------------------------------------
 
@@ -651,7 +682,7 @@ const GRAPH_SEEDS: Array<{ content: string; memory_type: string; tags: string[] 
 ];
 
 async function handleExplore(
-  body: { session_id?: string; text?: string; turn_id?: number },
+  body: { session_id?: string; text?: string; turn_id?: number; conversation_id?: string },
   secrets: Secrets
 ): Promise<LambdaResponse> {
   const { session_id, text } = body;
@@ -665,16 +696,12 @@ async function handleExplore(
   const agentId = agentIdFor(session_id);
   const project = `demo-${session_id}`;
 
-  // 1. Run the text through the real pipeline: extraction, dedup,
-  // contradiction detection, storage, and recall, in one engine call.
+  // 1. Run the text through the real pipeline in one engine call: recall now,
+  // extraction, contradiction detection and storage behind the answer.
   // With no text this is a fetch-only call: skip the turn and just return
   // the session's current graph (the explorer's initial load).
   let turn: {
     context?: Array<{ id?: string; content?: string; relevance_score?: number; memory_type?: string }>;
-    memories_stored?: Array<{ content: string; memory_type: string }>;
-    contradiction_details?: Array<{ old_content: string; new_content: string }>;
-    interference?: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }>;
-    proactive_recalls?: Array<{ content?: string; relevance?: number; memory_id?: string }>;
   } = {};
   if (text && text.trim()) {
     try {
@@ -684,6 +711,7 @@ async function handleExplore(
         turn_id: body.turn_id ?? 1,
         project_context: project,
         agent_id: agentId,
+        session_id: conversationFor(session_id, body.conversation_id),
       })) as typeof turn;
     } catch (err) {
       console.error("explore process_turn failed:", err);
@@ -694,14 +722,14 @@ async function handleExplore(
   // 2. The session's graph after the turn: this space's memories only
   // (agent scoped), raw turn captures excluded so the graph shows facts.
   // The shared explorer space self-seeds when found empty (first visitor
-  // after the nightly reset), so the graph always has something to relate to.
+  // after the cleanup), so the graph always has something to relate to.
   // The platform lists memories with a memory_id field; normalize to the id
   // the graph client keys nodes by, and drop anything without one. An
   // undefined id here is what made force-graph collapse every node into one.
   const listNodes = async (): Promise<GraphNode[]> => {
     const listed = (await mentedbRestGet(
       secrets,
-      `/api/memories?agent_id=${agentId}&exclude_tag=turn&limit=200`
+      `/api/memories?agent_id=${agentId}&exclude_tag=turn&limit=100`
     )) as {
       memories?: Array<{
         memory_id?: string;
@@ -717,7 +745,7 @@ async function handleExplore(
     const out: GraphNode[] = [];
     for (const m of raw) {
       const id = m.memory_id ?? m.id;
-      if (!id || seen.has(id)) continue;
+      if (!id || seen.has(id) || isWorkingMaterial(m.tags)) continue;
       seen.add(id);
       out.push({
         id,
@@ -750,15 +778,10 @@ async function handleExplore(
   const nodeIds = new Set(nodes.map((n) => n.id));
   const byContent = new Map(nodes.map((n) => [n.content.trim(), n.id]));
 
-  // 3. Resolve the ids of what this turn stored and recalled, so the client
-  // can animate exactly those nodes. Context items carry real memory ids and
+  // 3. Resolve the ids of what this turn recalled, so the client can animate
+  // exactly those nodes. Context items carry real memory ids and
   // relevance_score from the engine; content matching is only the fallback.
-  const storedRaw = Array.isArray(turn.memories_stored) ? turn.memories_stored : [];
-  const stored = storedRaw.map((m) => ({
-    content: m.content,
-    memory_type: m.memory_type,
-    id: byContent.get(m.content.trim()) ?? null,
-  }));
+  // What the turn stores lands behind the answer, and the client polls for it.
   const recalledRaw = dedupeByContent(
     (Array.isArray(turn.context) ? turn.context : []) as Array<{
       id?: string;
@@ -769,15 +792,16 @@ async function handleExplore(
   );
   const recalled = recalledRaw.slice(0, 8).map((m) => ({
     content: m.content,
-    memory_type: m.memory_type ?? "semantic",
+    memory_type: typeName(m.memory_type ?? "semantic"),
     relevance: m.relevance_score ?? 0,
     id: m.id ?? byContent.get((m.content ?? "").trim()) ?? null,
   }));
   // Recall reaches shared/global memories that live outside this space's
   // listing; add them as real nodes so the graph can highlight what the
-  // engine actually recalled instead of silently dropping it.
+  // engine actually recalled instead of silently dropping it. Past messages
+  // stay out: they are what was said, not facts.
   for (const r of recalled) {
-    if (r.id && !nodeIds.has(r.id)) {
+    if (r.id && r.memory_type !== "episodic" && !nodeIds.has(r.id)) {
       nodeIds.add(r.id);
       nodes.push({
         id: r.id,
@@ -791,10 +815,7 @@ async function handleExplore(
   // 4. Typed edges around the memories this turn touched. Depth 1 per focus
   // node, a handful of parallel lookups, edges filtered to this session's
   // nodes so nothing leaks across sessions.
-  const focusIds = [
-    ...stored.map((s) => s.id),
-    ...recalled.map((r) => r.id),
-  ].filter((id): id is string => !!id);
+  const focusIds = recalled.map((r) => r.id).filter((id): id is string => !!id && nodeIds.has(id));
   // Fetch-only load (no turn): sample a random rotation of nodes so repeated
   // polls progressively discover the whole space's edges instead of always
   // fetching the same few neighborhoods. The client accumulates edges, so
@@ -834,10 +855,6 @@ async function handleExplore(
               .map((r) => `- ${r.content}`)
               .join("\n")}`
           : "You have no relevant memories yet.";
-      const contradictionNote =
-        Array.isArray(turn.contradiction_details) && turn.contradiction_details.length > 0
-          ? `This turn REPLACED an older fact: "${turn.contradiction_details[0].old_content}" is now superseded by "${turn.contradiction_details[0].new_content}".`
-          : "";
       const raw = await callBedrock(
         [
           "You are the voice of a live memory-graph demo. Reply in EXACTLY ONE short sentence,",
@@ -854,7 +871,6 @@ async function handleExplore(
           "  is not below, say you keep only the corrected version and give the current one.",
           "- No markdown, no lists, no preamble.",
           memoryContext,
-          contradictionNote,
         ].join("\n"),
         [{ role: "user", content: text.trim() }]
       );
@@ -898,14 +914,8 @@ async function handleExplore(
     edges.set(edgeKey(edge), edge);
   }
 
-  const contradictions = Array.isArray(turn.contradiction_details) ? turn.contradiction_details : [];
   return respond(200, {
-    stored,
     recalled,
-    contradiction: contradictions.length > 0
-      ? { old: contradictions[0].old_content, new: contradictions[0].new_content }
-      : null,
-    interference: Array.isArray(turn.interference) ? turn.interference : [],
     response,
     nodes,
     edges: [...edges.values()],
@@ -946,7 +956,7 @@ const PERSONAS: Record<string, Array<{ content: string; memory_type: string; tag
     },
     {
       content:
-        "Last time I used Firebase it was terrible — the billing was unpredictable and queries were limited",
+        "Last time I used Firebase it was terrible, the billing was unpredictable and queries were limited",
       memory_type: "anti_pattern",
       tags: ["pain", "firebase"],
     },
@@ -970,7 +980,7 @@ const PERSONAS: Record<string, Array<{ content: string; memory_type: string; tag
     },
     {
       content:
-        "I prefer PyTorch over TensorFlow — the debugging is much easier",
+        "I prefer PyTorch over TensorFlow, the debugging is much easier",
       memory_type: "semantic",
       tags: ["preference", "framework"],
     },
@@ -981,7 +991,7 @@ const PERSONAS: Record<string, Array<{ content: string; memory_type: string; tag
     },
     {
       content:
-        "I had a bad experience with Google Colab — kept disconnecting during long training runs",
+        "I had a bad experience with Google Colab, it kept disconnecting during long training runs",
       memory_type: "anti_pattern",
       tags: ["pain", "colab"],
     },
@@ -1017,7 +1027,7 @@ const PERSONAS: Record<string, Array<{ content: string; memory_type: string; tag
     },
     {
       content:
-        "We tried Mixpanel before and the pricing model was confusing — switched to Amplitude",
+        "We tried Mixpanel before and the pricing model was confusing, so we switched to Amplitude",
       memory_type: "anti_pattern",
       tags: ["pain", "analytics"],
     },
@@ -1058,23 +1068,8 @@ async function handleSeed(
     seeded = result.stored ?? memories.length;
   } catch (err) {
     console.error("Batch seed failed:", err);
+    return respond(502, { error: "The example memories could not be loaded. Please try again." });
   }
-  const results: PromiseSettledResult<unknown>[] = [];
-  results
-    .filter((r) => r.status === "rejected")
-    .forEach((r) => console.error("Failed to seed memory:", (r as PromiseRejectedResult).reason));
-
-  // Fire-and-forget process_turn so it doesn't block the response. Must carry
-  // agent_id: without it the turn is stored nil-owned, which is globally
-  // visible to every session and leaks across the demo's per-session
-  // isolation (a fresh visitor would recall this seed turn).
-  mentedbToolCall(secrets, "process_turn", {
-    user_message: `[system] Persona initialized: ${persona}`,
-    assistant_response: "",
-    turn_id: 0,
-    project_context: project,
-    agent_id: agentIdFor(session_id),
-  }).catch((err) => console.error("process_turn for seed project failed:", err));
 
   return respond(200, { ok: true, seeded, memories: memories.map((m, i) => ({
     id: `seed-${i}`,
@@ -1083,6 +1078,115 @@ async function handleSeed(
     tags: m.tags,
     health: 1.0,
   }))});
+}
+
+// ---------------------------------------------------------------------------
+// Two people, one agent: both talk to the agent of their browser session, each
+// under a user id of their own. The model gets one message and the memories the
+// engine returned for it, never a chat history, so the answer can only know
+// what those memories say.
+// ---------------------------------------------------------------------------
+
+const SHARED_FACT = "The team dinner is on Thursday at 7 pm at Lupo.";
+
+async function handlePeopleAsk(
+  req: PeopleAskRequest,
+  secrets: Secrets
+): Promise<LambdaResponse> {
+  const { session_id: sessionId, person } = req;
+  const message = typeof req.message === "string" ? req.message.trim() : "";
+  if (!validSession(sessionId)) return respond(400, { error: "Missing or invalid session_id" });
+  if (!isPerson(person)) return respond(400, { error: "Unknown person" });
+  if (message.length < 2 || message.length > 400) {
+    return respond(400, { error: "A message of 2 to 400 characters is required" });
+  }
+
+  const agentId = agentIdFor(sessionId);
+  const userId = userIdFor(sessionId, person);
+  let turn: { context?: MemoryContext[] };
+  try {
+    turn = (await mentedbToolCall(secrets, "process_turn", {
+      user_message: message,
+      assistant_response: "",
+      turn_id: 1,
+      project_context: `demo-${sessionId}`,
+      agent_id: agentId,
+      user_id: userId,
+      session_id: `demo-${sessionId}-${person}`,
+    })) as typeof turn;
+  } catch (err) {
+    console.error("people process_turn failed:", err);
+    return respond(502, { error: "The memory service did not answer. Please try again." });
+  }
+  const received = Array.isArray(turn.context) ? turn.context : [];
+
+  const system = [
+    `You are an assistant that several people talk to. Right now you are talking to ${PEOPLE[person]}.`,
+    "Answer in one or two short sentences, in plain text.",
+    `If ${PEOPLE[person]} tells you something, confirm that one thing.`,
+    "If you are asked something, answer only from the memories below. If they do not hold the",
+    "answer, say that you do not know. Never guess, and never tell what to do about it.",
+    `"The user" in a memory is ${PEOPLE[person]}.`,
+    "",
+    "Memories:",
+    received.length ? received.map((m) => `- ${m.content}`).join("\n") : "(none)",
+  ].join("\n");
+
+  // Whose memory each one is comes from the account's own list, not from the
+  // fact that it was returned.
+  const [answer, listed] = await Promise.all([
+    callBedrock(system, [{ role: "user", content: message }]),
+    received.length
+      ? (mentedbRestGet(secrets, `/api/memories?agent_id=${agentId}&limit=100`) as Promise<{
+          memories?: ListedMemory[];
+        }>).catch(() => ({ memories: [] as ListedMemory[] }))
+      : { memories: [] as ListedMemory[] },
+  ]);
+  const ownerOf = new Map((listed.memories ?? []).map((m) => [m.memory_id, m.user_id ?? ""]));
+  const people = new Map(
+    (Object.keys(PEOPLE) as Person[]).map((p) => [userIdFor(sessionId, p), p as string])
+  );
+
+  return respond(200, {
+    response: answer,
+    model: BEDROCK_MODEL_DISPLAY,
+    memories: received.map((m) => {
+      const owner = m.id ? ownerOf.get(m.id) : undefined;
+      return {
+        id: m.id ?? null,
+        content: m.content ?? "",
+        type: typeName(m.memory_type),
+        reason: m.reason ?? null,
+        owner: owner === undefined ? null : (people.get(owner) ?? "shared"),
+      };
+    }),
+  });
+}
+
+// The agent of this browser session owns the fact and no user does, so both
+// people get it and no other visitor does.
+async function handlePeopleShare(
+  req: { session_id?: unknown },
+  secrets: Secrets
+): Promise<LambdaResponse> {
+  const { session_id: sessionId } = req;
+  if (!validSession(sessionId)) return respond(400, { error: "Missing or invalid session_id" });
+  try {
+    await mentedbToolCall(secrets, "store_memories", {
+      agent_id: agentIdFor(sessionId),
+      memories: [
+        {
+          content: SHARED_FACT,
+          memory_type: "semantic",
+          tags: ["team", `project:demo-${sessionId}`],
+        },
+      ],
+    });
+  } catch (err) {
+    console.error("people store_memories failed:", err);
+    return respond(502, { error: "The shared fact could not be saved. Please try again." });
+  }
+  return respond(200, { content: SHARED_FACT });
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,36 +1201,64 @@ async function handleSeed(
 const RETENTION_HOURS = 3;
 const CLEANUP_MAX_PER_RUN = 3000;
 
-async function runDemoCleanup(secrets: Secrets): Promise<number> {
-  const cutoffMicros = (Date.now() - RETENTION_HOURS * 3600 * 1000) * 1000;
-  const toDelete: string[] = [];
+interface StoredMemory {
+  id: string;
+  created_at: string | number;
+  agent_id: string;
+}
+
+// Every memory of the account, whoever it belongs to. The export also holds the
+// raw turns and example requests, which the memory list leaves out. If it does
+// not answer, the list still covers the facts.
+async function* accountMemories(secrets: Secrets): AsyncGenerator<StoredMemory> {
+  const exported = async (after: string) =>
+    (await mentedbRestGet(
+      secrets,
+      `/api/memories/export?limit=1000${after ? `&after=${encodeURIComponent(after)}` : ""}`
+    )) as { memories?: StoredMemory[]; next?: string | null };
+  let page = await exported("").catch((err) => {
+    console.error("export failed, falling back to the memory list:", err);
+    return null;
+  });
+  if (page) {
+    for (let i = 0; i < 80 && page; i++) {
+      yield* page.memories ?? [];
+      page = page.next ? await exported(page.next) : null;
+    }
+    return;
+  }
   let cursor = "";
-  for (let i = 0; i < 80 && toDelete.length < CLEANUP_MAX_PER_RUN; i++) {
-    const url = `${secrets.MENTEDB_API_URL}/api/memories?limit=100${
-      cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""
-    }`;
-    const resp = await fetch(url, {
-      headers: { Authorization: `Bearer ${secrets.MENTEDB_API_KEY}` },
-    });
-    if (!resp.ok) break;
-    const data = (await resp.json()) as {
-      memories?: Array<{ memory_id: string; created_at: string; agent_id: string }>;
-      next_cursor?: string;
-    };
-    const mems = data.memories ?? [];
-    if (!mems.length) break;
-    // The seeded preset agent files are permanent fixtures of the demo, not
-    // visitor debris; retention must never sweep them (it did once, which
-    // left the agent files demo answering with zero receipts).
-    const presetAgents = new Set(
-      Object.values(AGENT_FILE_PRESETS).map((p) => agentIdFor(p.agent_key))
-    );
-    for (const m of mems) {
-      if (presetAgents.has(m.agent_id)) continue;
-      if (Number(m.created_at) < cutoffMicros) toDelete.push(m.memory_id);
+  for (let i = 0; i < 80; i++) {
+    const data = (await mentedbRestGet(
+      secrets,
+      `/api/memories?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`
+    )) as { memories?: ListedMemory[]; next_cursor?: string | null };
+    for (const m of data.memories ?? []) {
+      yield { id: m.memory_id ?? "", created_at: m.created_at ?? "", agent_id: m.agent_id ?? "" };
     }
     cursor = data.next_cursor ?? "";
-    if (!cursor) break;
+    if (!cursor) return;
+  }
+}
+
+async function runDemoCleanup(secrets: Secrets): Promise<number> {
+  const cutoffMicros = (Date.now() - RETENTION_HOURS * 3600 * 1000) * 1000;
+  // The seeded preset agent files are permanent fixtures of the demo, not
+  // visitor debris; retention must never sweep them (it did once, which
+  // left the agent files demo answering with zero receipts).
+  const presetAgents = new Set(
+    Object.values(AGENT_FILE_PRESETS).map((p) => agentIdFor(p.agent_key))
+  );
+  const toDelete: string[] = [];
+  try {
+    for await (const m of accountMemories(secrets)) {
+      if (!m.id || typeof m.agent_id !== "string" || presetAgents.has(m.agent_id)) continue;
+      const createdAt = Number(m.created_at);
+      if (createdAt > 0 && createdAt < cutoffMicros) toDelete.push(m.id);
+      if (toDelete.length >= CLEANUP_MAX_PER_RUN) break;
+    }
+  } catch (err) {
+    console.error("reading the memories stopped early:", err);
   }
   let deleted = 0;
   const concurrency = 10;
@@ -1310,7 +1442,7 @@ export const handler = async (
   if (!withinLimit) {
     return respond(
       429,
-      { error: "Rate limit exceeded. Max 500 requests per hour." },
+      { error: "You have reached the limit of this demo for now. Please try again in an hour." },
       origin
     );
   }
@@ -1361,9 +1493,19 @@ export const handler = async (
 
     if (method === "POST" && path === "/api/explore") {
       const result = await handleExplore(
-        body as { session_id?: string; text?: string; turn_id?: number },
+        body as { session_id?: string; text?: string; turn_id?: number; conversation_id?: string },
         secrets
       );
+      return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
+    }
+
+    if (method === "POST" && path === "/api/people/ask") {
+      const result = await handlePeopleAsk(body, secrets);
+      return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
+    }
+
+    if (method === "POST" && path === "/api/people/share") {
+      const result = await handlePeopleShare(body, secrets);
       return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
     }
 
