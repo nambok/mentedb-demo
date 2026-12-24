@@ -1,4 +1,4 @@
-import type { ConversationRecord } from './longPrompt';
+import type { ConversationRecord, LongAnswer } from './longPrompt';
 const BASE = '';
 
 export interface ChatRequest {
@@ -264,29 +264,10 @@ export async function askAgentFile(req: {
 
 // --- One long conversation ---
 
-export interface LongSide {
-  answer: string;
-  /** Tokens as the model counted them. */
-  input_tokens: number;
-  output_tokens: number;
-  cost_usd: number;
-  model_seconds: number;
-}
+export type { LongAnswer, LongMemorySide, LongSide } from './longPrompt';
 
-export interface LongMemorySide extends LongSide {
-  memory_seconds: number;
-  memories: Array<{ content: string; type: string; reason: string }>;
-}
-
-export interface LongAnswer {
-  model: string;
-  price_per_million: { input: number; output: number };
-  without: LongSide | { error: string };
-  with: LongMemorySide | { error: string };
-}
-
-/** What was recorded while the conversation was loaded, or null if that is still
- *  to come. */
+/** What has been recorded while the conversation was loaded, or null if that has
+ *  not begun. */
 export async function longRecord(signal: AbortSignal): Promise<ConversationRecord | null> {
   const res = await fetch(`${BASE}/api/long/record`, { signal });
   if (!res.ok) throw await readError(res, 'The recorded numbers did not come through.');

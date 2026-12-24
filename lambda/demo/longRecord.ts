@@ -50,12 +50,10 @@ export async function writeLoading(now: Loading): Promise<void> {
   now.step += 1;
 }
 
-/** The record for the chart, once every message is in. */
-export async function finishedRecord(): Promise<ConversationRecord | null> {
+/** What the page shows: every message that is in, and the recorded answers. */
+export async function publicRecord(): Promise<ConversationRecord | null> {
   const loading = await readLoading();
-  const messages = SESSIONS.reduce((n, s) => n + s.exchanges.length, 0);
-  const { exchanges = [] } = loading?.record ?? {};
-  const done =
-    loading?.version === STORY_VERSION && exchanges.length === messages && exchanges.every((e) => e.stored);
-  return done ? { exchanges } : null;
+  if (loading?.version !== STORY_VERSION) return null;
+  const { exchanges, examples } = loading.record;
+  return { exchanges: exchanges.filter((e) => e.stored), examples };
 }

@@ -66,4 +66,35 @@ export interface ConversationRecord {
     input_tokens?: { without: number; with: number }
     stored: boolean
   }>
+  /** The suggested questions, answered both ways once everything was loaded. */
+  examples?: LongExample[]
+}
+
+export interface LongExample {
+  question: string
+  new_conversation: boolean
+  /** When it was answered, in milliseconds. */
+  at: number
+  answer: LongAnswer
+}
+
+export interface LongSide {
+  answer: string
+  /** Tokens as the model counted them. */
+  input_tokens: number
+  output_tokens: number
+  cost_usd: number
+  model_seconds: number
+}
+
+export interface LongMemorySide extends LongSide {
+  memory_seconds: number
+  memories: Array<{ content: string; type: string; reason: string }>
+}
+
+export interface LongAnswer {
+  model: string
+  price_per_million: { input: number; output: number }
+  without: LongSide | { error: string }
+  with: LongMemorySide | { error: string }
 }
