@@ -46,15 +46,9 @@ cd frontend && npm install && npm run dev
 cd lambda/demo && npm install && npm run dev
 ```
 
-The conversation of `/long-conversation` is in `frontend/src/data/longConversation.ts`. After changing
-it, load it into MenteDB again and commit the record this writes, from which the chart is drawn:
-
-```bash
-cd lambda/demo
-MENTEDB_API_URL=... MENTEDB_API_KEY=... npm run load:long -- --measure --fresh
-```
-
-`--measure` counts the tokens with the model and needs AWS credentials for Bedrock.
+The conversation of `/long-conversation` is in `frontend/src/data/longConversation.ts`. A scheduled
+function (`lambda/demo/loadLong.ts`) loads it into MenteDB and counts the tokens the chart shows. After a
+change to the text it forgets the old copy and loads the new one by itself, which takes about an hour.
 
 ## Security
 

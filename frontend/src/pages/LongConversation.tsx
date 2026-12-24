@@ -7,7 +7,8 @@ import { ArrowLeft, Loader2, MessageSquarePlus, Pause, Play, Undo2 } from 'lucid
 import StoryLog from '../components/StoryLog'
 import TokenChart from '../components/TokenChart'
 import { SESSIONS } from '../data/longConversation'
-import { askLong, type LongAnswer, type LongMemorySide, type LongSide } from '../lib/api'
+import { askLong, longRecord, type LongAnswer, type LongMemorySide, type LongSide } from '../lib/api'
+import type { ConversationRecord } from '../lib/longPrompt'
 import { conversationGrowth, type Point } from '../lib/longRecord'
 
 const QUESTIONS = [
@@ -38,9 +39,9 @@ const PLAY_MS = 350
 const NUM = new Intl.NumberFormat('en-US')
 const dollars = (usd: number) => `$${usd.toFixed(5)}`
 
-const GROWTH = conversationGrowth()
-const MESSAGES = GROWTH.points.length
-const TOTALS = GROWTH.points.reduce<Point[]>((all, p) => {
+const TEXT_ONLY = conversationGrowth()
+const MESSAGES = TEXT_ONLY.points.length
+const inTotal = (points: Point[]) => points.reduce<Point[]>((all, p) => {
   const before = all.at(-1)
   return [
     ...all,
@@ -159,6 +160,18 @@ export default function LongConversation() {
   const [follow, setFollow] = useState(false)
   const [total, setTotal] = useState(false)
 
+  // Undefined until the answer is here, null when nothing has been recorded.
+  const [record, setRecord] = useState<ConversationRecord | null>()
+  const [recordError, setRecordError] = useState('')
+  useEffect(() => {
+    const controller = new AbortController()
+    longRecord(controller.signal).then(setRecord, (err) => {
+      if (!controller.signal.aborted) setRecordError(err instanceof Error ? err.message : String(err))
+    })
+    return () => controller.abort()
+  }, [])
+  const growth = useMemo(() => conversationGrowth(record), [record])
+
   const [visit, setVisit] = useState(() => ({ id: crypto.randomUUID() as string, fresh: false }))
   const [asked, setAsked] = useState<Asked[]>([])
   const [text, setText] = useState('')
@@ -179,8 +192,8 @@ export default function LongConversation() {
     const from = shown >= MESSAGES ? 0 : shown
     if (reduced) {
       // One session at a time, each time the button is pressed.
-      const session = from === 0 ? 0 : GROWTH.points[from - 1].session + 1
-      setShown(GROWTH.points.findLastIndex((p) => p.session === session) + 1)
+      const session = from === 0 ? 0 : TEXT_ONLY.points[from - 1].session + 1
+      setShown(TEXT_ONLY.points.findLastIndex((p) => p.session === session) + 1)
       return
     }
     setShown(Math.max(from, 1))
@@ -225,7 +238,7 @@ export default function LongConversation() {
     if (!controller.signal.aborted) setBusy(false)
   }
 
-  const points = total ? TOTALS : GROWTH.points
+  const points = total ? inTotal(growth.points) : growth.points
   const now = points[shown - 1]
   const newestFirst = useMemo(() => [...asked].reverse(), [asked])
   const price = asked.findLast((a) => a.answer)?.answer?.price_per_million
@@ -299,7 +312,7 @@ export default function LongConversation() {
                   </dt>
                   <dd className="mt-1 text-2xl font-semibold tabular-nums">
                     {now.with === null ? (
-                      <span className="text-sm font-normal text-zinc-400">Not recorded yet</span>
+                      <span className="text-sm font-normal text-zinc-400">{record === null ? 'Not recorded yet' : recordError ? 'Not available' : 'Loading'}</span>
                     ) : (
                       NUM.format(now.with)
                     )}
@@ -309,7 +322,7 @@ export default function LongConversation() {
               <TokenChart
                 points={points}
                 shown={shown}
-                measured={GROWTH.measured}
+                measured={growth.measured}
                 label={`Input tokens ${total ? 'in total' : 'per message'} as the conversation grows. The numbers are in the table below.`}
               />
 
@@ -341,11 +354,12 @@ export default function LongConversation() {
               </div>
 
               <p className="mt-4 text-xs leading-relaxed text-zinc-400">
-                {GROWTH.measured
+                {growth.measured
                   ? 'Input tokens as the model counted them when the conversation was loaded.'
                   : 'Estimated from the length of the text, four characters to a token. The answers below are measured.'}
-                {!GROWTH.loaded &&
-                  ' The line with MenteDB is recorded while the conversation is loaded, and that has not happened yet.'}
+                {record === null &&
+                  ' The line with MenteDB is recorded while the conversation is loaded, and that is still going on.'}
+                {recordError && ` ${recordError}`}
               </p>
               <details className="mt-3 text-xs">
                 <summary className="cursor-pointer text-zinc-300 hover:text-zinc-100">Show the numbers</summary>
@@ -407,9 +421,9 @@ export default function LongConversation() {
             </button>
           </div>
 
-          {!GROWTH.loaded && (
+          {record === null && (
             <p className="mt-4 rounded-xl border border-amber-400/30 bg-amber-400/[0.06] px-4 py-3 text-sm text-amber-100">
-              The conversation has not been loaded into MenteDB yet, so the side with MenteDB may find nothing.
+              The conversation is still being loaded into MenteDB, so the side with MenteDB may not find everything yet.
             </p>
           )}
 

@@ -1,8 +1,4 @@
 import {
-  SecretsManagerClient,
-  GetSecretValueCommand,
-} from "@aws-sdk/client-secrets-manager";
-import {
   DynamoDBClient,
   UpdateItemCommand,
   GetItemCommand,
@@ -10,7 +6,9 @@ import {
 import { AGENT_FILE_PRESETS, agentFilePrompt } from "./agentFiles";
 import { BEDROCK_MODEL_DISPLAY, PRICE_PER_MILLION, callBedrock } from "./bedrock";
 import { LONG_AGENT_ID, answerLongQuestion, readLongQuestion } from "./longConversation";
+import { finishedRecord } from "./longRecord";
 import { callTool, mentedbRestGet, uuidFrom, type MentedbAccess } from "./mentedb";
+import { getSecrets } from "./secrets";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -70,30 +68,12 @@ interface LambdaResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Secrets cache (cold-start singleton)
+// Clients
 // ---------------------------------------------------------------------------
 
 type Secrets = MentedbAccess;
 
-let cachedSecrets: Secrets | null = null;
-
-const smClient = new SecretsManagerClient({});
 const ddbClient = new DynamoDBClient({});
-
-async function getSecrets(): Promise<Secrets> {
-  if (cachedSecrets) return cachedSecrets;
-
-  const secretArn = process.env.SECRET_ARN;
-  if (!secretArn) throw new Error("SECRET_ARN env var not set");
-
-  const resp = await smClient.send(
-    new GetSecretValueCommand({ SecretId: secretArn })
-  );
-  if (!resp.SecretString) throw new Error("Secret value is empty");
-
-  cachedSecrets = JSON.parse(resp.SecretString) as Secrets;
-  return cachedSecrets;
-}
 
 // ---------------------------------------------------------------------------
 // CORS / origin helpers
@@ -1490,6 +1470,10 @@ export const handler = async (
     if (method === "POST" && path === "/api/long/ask") {
       const result = await handleLongAsk(body, secrets, clientIp);
       return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
+    }
+
+    if (method === "GET" && path === "/api/long/record") {
+      return respond(200, { record: await finishedRecord() }, origin);
     }
 
     // Health check

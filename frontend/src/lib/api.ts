@@ -1,3 +1,4 @@
+import type { ConversationRecord } from './longPrompt';
 const BASE = '';
 
 export interface ChatRequest {
@@ -282,6 +283,14 @@ export interface LongAnswer {
   price_per_million: { input: number; output: number };
   without: LongSide | { error: string };
   with: LongMemorySide | { error: string };
+}
+
+/** What was recorded while the conversation was loaded, or null if that is still
+ *  to come. */
+export async function longRecord(signal: AbortSignal): Promise<ConversationRecord | null> {
+  const res = await fetch(`${BASE}/api/long/record`, { signal });
+  if (!res.ok) throw await readError(res, 'The recorded numbers did not come through.');
+  return ((await res.json()) as { record: ConversationRecord | null }).record;
 }
 
 export async function askLong(

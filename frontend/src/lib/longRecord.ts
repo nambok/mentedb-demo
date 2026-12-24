@@ -20,16 +20,9 @@ export interface Growth {
   loaded: boolean
 }
 
-// The file is there once the conversation has been loaded; until then the page
-// shows only what it can tell without it.
-const files = import.meta.glob<ConversationRecord>('../data/longConversationRecord.json', {
-  eager: true,
-  import: 'default',
-})
-
-/** Input tokens per message as the conversation grows, for both ways. */
-export function conversationGrowth(): Growth {
-  const record = Object.values(files)[0]
+/** Input tokens per message as the conversation grows, for both ways. Without the
+ *  record it holds only what the text alone can tell. */
+export function conversationGrowth(record?: ConversationRecord | null): Growth {
   const total = SESSIONS.reduce((n, s) => n + s.exchanges.length, 0)
   const loaded = record?.exchanges.length === total && record.exchanges.every((e) => e.stored)
   const measured = loaded && record.exchanges.every((e) => e.input_tokens)

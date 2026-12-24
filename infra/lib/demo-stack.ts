@@ -122,6 +122,47 @@ export class DemoStack extends cdk.Stack {
       })
     );
 
+    // Loads the long conversation into MenteDB, once, over as many runs as it
+    // takes. Afterwards a run reads one row and stops. A run ends before the
+    // next one starts.
+    const loadLongFn = new nodejs.NodejsFunction(this, "LoadLongFunction", {
+      functionName: `${prefix}-demo-load-long`,
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.X86_64,
+      entry: path.join(repoRoot, "lambda/demo/loadLong.ts"),
+      projectRoot: repoRoot,
+      depsLockFilePath: path.join(repoRoot, "lambda/demo/package-lock.json"),
+      handler: "handler",
+      memorySize: 256,
+      timeout: cdk.Duration.minutes(14),
+      retryAttempts: 0,
+      environment: {
+        SECRET_ARN: apiSecrets.secretArn,
+        RATE_LIMIT_TABLE: rateLimitTable.tableName,
+      },
+      bundling: {
+        minify: true,
+        sourceMap: true,
+        target: "node22",
+        format: nodejs.OutputFormat.ESM,
+        mainFields: ["module", "main"],
+        externalModules: ["@aws-sdk/*"],
+      },
+    });
+    apiSecrets.grantRead(loadLongFn);
+    rateLimitTable.grantReadWriteData(loadLongFn);
+    loadLongFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["bedrock:InvokeModel"],
+        resources: [`arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0`],
+      })
+    );
+    new events.Rule(this, "LoadLongSchedule", {
+      ruleName: `${prefix}-demo-load-long`,
+      schedule: events.Schedule.rate(cdk.Duration.minutes(15)),
+      targets: [new targets.LambdaFunction(loadLongFn, { retryAttempts: 0 })],
+    });
+
     const fnUrl = demoFn.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
       invokeMode: lambda.InvokeMode.BUFFERED,
