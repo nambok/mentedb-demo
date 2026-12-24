@@ -1,4 +1,5 @@
 import { callBedrock } from "./bedrock";
+import { CHAT_STYLE } from "./chatPrompt";
 
 /** The answer of the shared graph: from the recalled facts, and with the ones it used. */
 export interface ExploreAnswer {
@@ -15,38 +16,36 @@ export interface ToldFact {
 /** Who said a fact: this visitor, another one, or nobody but us, as an example. */
 export type Teller = "visitor" | "other" | "example" | "unknown";
 
-const HEADINGS: Record<Teller, string> = {
-  visitor: "What this visitor said. The user is this visitor:",
-  example: "Example facts about the team of this demo:",
-  unknown: "Not known who said it:",
-  other: "What other visitors said:",
-};
+/** What another visitor said is shown on the page and never answers this one: the
+ *  model takes "the user" in it for the visitor who asks. */
+type Counted = Exclude<Teller, "other">;
 
-/** The engine writes "the user" for whoever spoke. What another visitor said about
- *  themself never answers this one, or their home becomes the home of who asks. */
-const isAboutSomebodyElse = (fact: ToldFact) => fact.by === "other" && /\bthe user\b/i.test(fact.content);
+const HEADINGS: Record<Counted, string> = {
+  visitor: "Said by the visitor who writes now. The user in them is this visitor, so they answer what is asked about I and my:",
+  example: "Examples about the team of this demo. They answer any question they fit:",
+  unknown: "Nobody knows who said these. The user in them may be somebody else:",
+};
 
 const LONGEST = 400;
 
 export function explorePrompt(facts: ToldFact[]): string {
   return [
-    "You are a memory that many visitors share. A visitor writes one message. Fill in four fields, in this order. Always write the JSON object and nothing else.",
+    "You are a memory that many visitors share. A visitor writes one message, and you speak to this visitor. Fill in four fields, in this order. Always write the JSON object and nothing else.",
     "",
     '"kind": one word for what the message does. "news" when it tells you something, "question" when it wants something answered or told, "both" when it does both.',
-    '"news": for "news" and "both". One short sentence that takes in what the visitor said, and states it as something you know now and speaks to the visitor: their I is you, their my and our is your. Not "you said" or "you shared". Keep every name, number and date. When a fact below said otherwise about the same thing, add what it was before. It is new, so it need not be in the facts. Empty for "question".',
-    '"answer": for "question" and "both". At most two short sentences, from the facts below and nothing else, with their exact names, numbers and dates. When several facts answer it, name them all. When none answers it, say that this memory does not hold it yet. Never guess, and never mention fact numbers. Empty for "news".',
+    '"news": for "news" and "both". One short sentence to the visitor with what you know now. It is you who speaks, so turn the message around: what the visitor says with I, my, we and our becomes you and your. "I sold my boat" becomes "You sold your boat." Keep every name, number and date. When a fact below said otherwise about the same thing, add what it was before. Empty for "question".',
+    '"answer": for "question" and "both". At most two short sentences, from the facts below and nothing else, with their exact names, numbers and dates. When several facts answer it, name them all. When none answers it, say that this visitor has not told you that yet. Never guess, and never mention fact numbers. Empty for "news".',
     '"used": the numbers of the facts you needed for it, and no others.',
     "",
-    "The visitor says I, my and our about themself. Example facts may answer any question they fit.",
     "Plain words, no markdown.",
     "",
     '{"kind":"","news":"","answer":"","used":[]}',
     "",
-    ...(Object.keys(HEADINGS) as Teller[]).flatMap((by) => {
-      const lines = facts.flatMap((f, i) => (f.by === by && !isAboutSomebodyElse(f) ? [`${i + 1}. ${f.content}`] : []));
+    ...(Object.keys(HEADINGS) as Counted[]).flatMap((by) => {
+      const lines = facts.flatMap((f, i) => (f.by === by ? [`${i + 1}. ${f.content}`] : []));
       return lines.length ? [HEADINGS[by], ...lines, ""] : [];
     }),
-    facts.every(isAboutSomebodyElse) ? "There are no facts." : "",
+    facts.some((f) => f.by !== "other") ? "" : "There are no facts.",
   ].join("\n");
 }
 
@@ -81,9 +80,11 @@ export function readExploreAnswer(text: string, facts: number): ExploreAnswer | 
 }
 
 export async function exploreAnswer(message: string, facts: ToldFact[]): Promise<ExploreAnswer> {
-  const system = explorePrompt(facts);
+  // Told in the message itself, the model speaks to the visitor. As a system prompt
+  // it often hands the visitor's own sentence back.
+  const content = `${explorePrompt(facts)}\n\nThe message of the visitor:\n${message}`;
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const { text } = await callBedrock(system, [{ role: "user", content: message }], 300, attempt === 1 ? 0 : 0.5);
+    const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], 300);
     const read = readExploreAnswer(text, facts.length);
     if (read) return read;
   }
