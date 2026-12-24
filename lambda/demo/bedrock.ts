@@ -21,7 +21,8 @@ export interface ModelAnswer {
 export async function callBedrock(
   systemPrompt: string,
   messages: Array<{ role: string; content: string }>,
-  maxTokens = 1024
+  maxTokens = 1024,
+  temperature?: number
 ): Promise<ModelAnswer> {
   const payload = {
     system: [{ text: systemPrompt }],
@@ -29,7 +30,7 @@ export async function callBedrock(
       role: m.role,
       content: [{ text: m.content }],
     })),
-    inferenceConfig: { maxTokens },
+    inferenceConfig: temperature === undefined ? { maxTokens } : { maxTokens, temperature },
   };
 
   const command = new InvokeModelCommand({

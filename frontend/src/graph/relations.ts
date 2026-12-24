@@ -1,6 +1,6 @@
 import type { GraphEdgeT } from '../lib/api'
 
-export type LinkKind = 'replaces' | 'disagrees' | 'recalled' | 'other'
+export type LinkKind = 'replaces' | 'disagrees' | 'other'
 
 export interface MapLink {
   key: string
@@ -29,7 +29,6 @@ const WORDS: Record<string, { there: string; back: string; kind?: LinkKind }> = 
 const plain = (type: string) => type.replace(/_/g, ' ')
 
 export function relationWords(link: MapLink, from: string): string {
-  if (link.kind === 'recalled') return 'recalled for your message'
   const type = link.key.split('|')[2]
   const words = WORDS[type]
   if (!words) return plain(type)

@@ -1,10 +1,10 @@
 import {
   DynamoDBClient,
   UpdateItemCommand,
-  GetItemCommand,
 } from "@aws-sdk/client-dynamodb";
 import { AGENT_FILE_PRESETS, agentFilePrompt } from "./agentFiles";
 import { BEDROCK_MODEL_DISPLAY, PRICE_PER_MILLION, callBedrock } from "./bedrock";
+import { judgeAnswers } from "./judge";
 import { LONG_AGENT_ID, answerLongQuestion, readLongQuestion } from "./longConversation";
 import { publicRecord } from "./longRecord";
 import { callTool, mentedbRestGet, uuidFrom, type MentedbAccess } from "./mentedb";
@@ -39,14 +39,8 @@ interface SeedRequest {
 interface MemoryContext {
   id?: string;
   content: string;
-  relevance_score?: number;
   memory_type?: string;
-  tags?: string[];
-  is_new?: boolean;
-  from_cache?: boolean;
-  same_project?: boolean;
-  health?: number;
-  scope?: string;
+  created_at?: string | number;
   reason?: string;
 }
 
@@ -271,6 +265,27 @@ function dedupeByContent<T extends { content?: string }>(items: T[]): T[] {
   return out;
 }
 
+// The same words for both sides of the chat, so only the memories differ.
+const CHAT_STYLE = [
+  "You are a helpful assistant in a chat.",
+  "Answer the message itself, in at most 110 words. Say the most useful thing first.",
+  "When the user only tells you something, confirm it in one or two sentences and add at most one remark that matters for them.",
+  "No general tips nobody asked for, no closing phrases, no headings, and no code unless the user asks for code.",
+  "Do not invent facts about the user. Do not say that something was done which nobody told you.",
+];
+
+/** What was recalled, for a prompt: one line each, with the time it was learned. */
+function memoryLines(memories: MemoryContext[]): string {
+  if (!memories.length) return "(none)";
+  return memories
+    .map((m) => {
+      const at = Number(m.created_at) / 1000;
+      const learned = at > 0 ? `[${new Date(at).toISOString().slice(0, 19).replace("T", " ")}] ` : "";
+      return `- ${learned}${m.content}`;
+    })
+    .join("\n");
+}
+
 async function handleChat(
   body: ChatRequest,
   secrets: Secrets
@@ -286,17 +301,12 @@ async function handleChat(
   const turnId = messages.filter((m) => m.role === "user").length;
 
   let memoriesUsed: MemoryContext[] = [];
-  let interference: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }> = [];
-  let streamAlerts: Array<{ kind: string; ai_said?: string; stored?: string; summary?: string; old?: string; new?: string }> = [];
   let systemPrompt: string;
 
   if (mode === "with_memory") {
-    // 1. Call process_turn to recall + store, gracefully degrade if MenteDB is down
-    let turnResult: {
-      context?: MemoryContext[];
-      interference?: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }>;
-      stream_alerts?: Array<{ kind: string; ai_said?: string; stored?: string; summary?: string; old?: string; new?: string }>;
-    } = {};
+    // Recall and store in one call. Without the memory service the chat goes on,
+    // and says so instead of pretending that nothing is known.
+    let turnResult: { context?: MemoryContext[] } = {};
 
     // Trailing-turn pattern: this call stores the previous exchange (last
     // user message pairs with the assistant reply it produced) and recalls
@@ -314,75 +324,40 @@ async function handleChat(
         session_id: conversationFor(session_id, body.conversation_id),
       })) as typeof turnResult;
     } catch (err) {
-      console.error("process_turn failed, falling back to no-memory mode:", err);
+      console.error("process_turn failed:", err);
+      return respond(502, { error: "The memory service did not answer. Please try again." });
     }
 
     memoriesUsed = dedupeByContent(Array.isArray(turnResult.context) ? turnResult.context : []);
     // The platform answers first and stores behind the answer, so what this turn
     // saves or replaces is not in here; the page reads it from /api/memories.
-    // Two signals about what was recalled:
-    // interference (retrieved memories that compete, with disambiguation) and
-    // stream alerts (where the assistant's reply contradicts/corrects a stored fact).
-    interference = Array.isArray(turnResult.interference) ? turnResult.interference : [];
-    streamAlerts = Array.isArray(turnResult.stream_alerts) ? turnResult.stream_alerts : [];
-    // 2. Build memory-augmented system prompt
-    const memoriesFormatted =
-      memoriesUsed.length > 0
-        ? memoriesUsed
-            .map(
-              (m, i) =>
-                `${i + 1}. [${m.memory_type ?? "memory"}] ${m.content}`
-            )
-            .join("\n")
-        : "No prior memories found for this session.";
-
     systemPrompt = [
-      "You are a helpful AI assistant with persistent memory powered by MenteDB.",
-      "You remember previous conversations and preferences.",
+      ...CHAT_STYLE,
+      "You remember this user from earlier conversations. What you remember is below, with the time it was learned.",
+      "Use what bears on the message, and name it, so the answer fits this user and not anybody.",
+      "When the user asks what to use or do, start from what they already have and what went wrong for them before.",
+      "If two memories disagree, the one learned later holds. If the message corrects a memory, the message holds.",
+      "Never say that you remember something that is neither below nor in this conversation.",
+      '"The user" in a memory is the person you are talking to.',
       "",
-      "IMPORTANT: Keep responses concise (2-4 short paragraphs max).",
-      "Do NOT output long code blocks or step-by-step setup guides unless explicitly asked.",
-      "Use markdown formatting: **bold** for emphasis, bullet points for lists, `inline code` for technical terms.",
-      "",
-      "Recalled memories:",
-      memoriesFormatted,
-      "",
-      "Use these memories naturally in your responses.",
-      "Reference relevant context without being awkward about it.",
-      "If the user corrects something they told you before, acknowledge the change naturally.",
+      "Memories:",
+      memoryLines(memoriesUsed),
     ].join("\n");
   } else {
-    systemPrompt = [
-      "You are a helpful AI assistant.",
-      "",
-      "IMPORTANT: Keep responses concise (2-4 short paragraphs max).",
-      "Do NOT output long code blocks or step-by-step setup guides unless explicitly asked.",
-      "Use markdown formatting: **bold** for emphasis, bullet points for lists, `inline code` for technical terms.",
-    ].join("\n");
+    systemPrompt = CHAT_STYLE.join("\n");
   }
 
-  // 3. Call Bedrock
-  const { text: responseText } = await callBedrock(
-    systemPrompt,
-    messages
-  );
+  const reply = await callBedrock(systemPrompt, messages);
 
   return respond(200, {
-    response: responseText,
+    response: reply.text,
     model: BEDROCK_MODEL_DISPLAY,
+    input_tokens: reply.inputTokens,
     memories_used: memoriesUsed.map((m) => ({
       content: m.content ?? "",
-      relevance: m.relevance_score ?? null,
       type: typeName(m.memory_type),
-      is_new: m.is_new ?? false,
-      from_cache: m.from_cache ?? false,
-      health: m.health ?? 1,
-      scope: m.scope ?? "contextual",
       reason: m.reason ?? null,
-      tags: m.tags ?? [],
     })),
-    interference,
-    stream_alerts: streamAlerts,
     turn_id: turnId,
     mode,
   });
@@ -510,8 +485,8 @@ async function handleMemories(
 
 // ---------------------------------------------------------------------------
 // Graph explorer: one call that ingests arbitrary text through the real engine
-// and returns everything the animation needs: what was recalled, and the session's live knowledge graph (nodes + typed
-// edges) after the turn.
+// and returns what the page needs: what was recalled, the answer, and the graph (nodes
+// and typed edges) after the turn.
 // ---------------------------------------------------------------------------
 
 interface GraphNode {
@@ -537,15 +512,17 @@ interface ExploreEdge {
 }
 
 // Starting facts for the SHARED graph explorer space, stored when it is empty and
-// shown as examples: neutral, third-person (a communal graph is nobody's first
-// person). How they relate, and what replaces what, is left to the engine.
+// shown as examples. They are about a made up team, in words few visitors would use
+// about themselves: a visitor's own fact must not be taken for a fact about the
+// team, or replace one. How they relate, and what replaces what, is left to the
+// engine.
 const GRAPH_SEEDS: Array<{ content: string; memory_type: string; tags: string[] }> = [
   { content: "The team deploys every Friday afternoon and Sarah reviews each release", memory_type: "procedural", tags: ["team", "deploys"] },
-  { content: "TaskPilot stores its data in MongoDB", memory_type: "semantic", tags: ["taskpilot", "database"] },
-  { content: "TaskPilot moved from MongoDB to Postgres for relational queries", memory_type: "correction", tags: ["taskpilot", "database"] },
-  { content: "Max is a golden retriever who is allergic to chicken", memory_type: "semantic", tags: ["pets"] },
+  { content: "TaskPilot runs on a single server in Frankfurt", memory_type: "semantic", tags: ["taskpilot", "hosting"] },
+  { content: "TaskPilot moved from the server in Frankfurt to AWS in Dublin", memory_type: "correction", tags: ["taskpilot", "hosting"] },
+  { content: "Max is a golden retriever who loves to swim", memory_type: "semantic", tags: ["pets"] },
   { content: "Standup happens at 9:30 on Tuesdays in the Denver office", memory_type: "semantic", tags: ["team", "schedule"] },
-  { content: "The Denver office opened in March and hosts the platform team", memory_type: "semantic", tags: ["offices"] },
+  { content: "The Denver office has forty desks and hosts the platform team", memory_type: "semantic", tags: ["offices"] },
   { content: "The staging environment runs in eu-west-1 behind a feature flag", memory_type: "semantic", tags: ["infra"] },
   { content: "The design system pairs an emerald accent with dark zinc surfaces", memory_type: "semantic", tags: ["design"] },
 ];
@@ -596,6 +573,52 @@ async function relationsOf(nodes: GraphNode[], secrets: Secrets): Promise<Explor
   return [...edges.values()];
 }
 
+/** Everybody writes into this graph, so the answer has to know whose fact it is. */
+function whoSaid(node: GraphNode | undefined): string {
+  if (node?.example) return "example fact of this demo";
+  if (node?.yours) return "said by this visitor";
+  return node?.yours === false ? "said by another visitor" : "it is not known who said it";
+}
+
+async function exploreAnswer(
+  message: string,
+  facts: Array<{ content: string; by: string }>
+): Promise<{ answer: string; used: number[] | null }> {
+  const { text } = await callBedrock(
+    [
+      "You answer for a memory that many visitors share. Below are the facts it recalled for this message, with who said them.",
+      "If the visitor tells you something, confirm it in one plain sentence. If a fact below is about the same thing, say how the two go together.",
+      "If the visitor asks something, answer from the facts below and nothing else, with their exact names, numbers and dates.",
+      "Name every fact below that answers the question, not only the first one.",
+      "The visitor asks about themself with I, my or our. A fact another visitor said is not theirs, and an example fact is about the example team: use it if it fits, and say whose it is.",
+      "If no fact below answers the question, say in one sentence that this memory does not hold it. Never guess.",
+      "At most two short sentences, in plain words, without markdown.",
+      "",
+      'Answer with JSON only: {"answer":"your sentences","used":[numbers of the facts your answer rests on]}',
+      "",
+      "Facts:",
+      facts.map((f, i) => `${i + 1}. ${f.content} (${f.by})`).join("\n") || "(none)",
+    ].join("\n"),
+    [{ role: "user", content: message }],
+    300,
+    0
+  );
+  const json = text.slice(text.indexOf("{"), text.lastIndexOf("}") + 1);
+  try {
+    const said = JSON.parse(json) as { answer?: unknown; used?: unknown };
+    if (typeof said.answer !== "string" || !said.answer.trim()) throw new Error("no answer in it");
+    const used = (Array.isArray(said.used) ? said.used : [])
+      .map((n) => Number(n) - 1)
+      .filter((i) => Number.isInteger(i) && i >= 0 && i < facts.length);
+    return { answer: said.answer.trim().slice(0, 400), used };
+  } catch {
+    // Plain words instead of JSON are still an answer; which facts it used is not known.
+    const plain = text.replace(/[{}"]/g, "").trim();
+    if (!plain) throw new Error("the model said nothing");
+    return { answer: plain.slice(0, 400), used: null };
+  }
+}
+
 async function handleExplore(
   body: { session_id?: string; text?: string; turn_id?: number; conversation_id?: string },
   secrets: Secrets
@@ -617,7 +640,7 @@ async function handleExplore(
   // With no text this is a fetch-only call: skip the turn and just return
   // the session's current graph (the explorer's initial load).
   let turn: {
-    context?: Array<{ id?: string; content?: string; relevance_score?: number; memory_type?: string }>;
+    context?: Array<{ id?: string; content?: string; memory_type?: string }>;
   } = {};
   if (text && text.trim()) {
     try {
@@ -704,13 +727,11 @@ async function handleExplore(
       id?: string;
       content: string;
       memory_type?: string;
-      relevance_score?: number;
     }>
   );
-  const recalled = recalledRaw.slice(0, 8).map((m) => ({
+  const recalled = recalledRaw.map((m) => ({
     content: m.content,
     memory_type: typeName(m.memory_type ?? "semantic"),
-    relevance: m.relevance_score ?? 0,
     id: m.id ?? byContent.get((m.content ?? "").trim()) ?? null,
   }));
   // Recall reaches shared/global memories that live outside this space's
@@ -736,46 +757,25 @@ async function handleExplore(
   // types and scores. Nothing is added from the wording.
   const relations = relationsOf(nodes, secrets);
 
-  // 5. A short grounded reply, so visitors see the brain AND the voice. Uses
-  // the recalled memories as context; degrades to null if the model is down.
+  // 5. A short answer from the recalled memories alone. The model also names the
+  // ones it used, so the page can show them. No answer when the model is down.
   let response: string | null = null;
+  let used: number[] | null = null;
   if (text && text.trim()) {
     try {
-      const memoryContext =
-        recalled.length > 0
-          ? `You remember these facts about this shared space:\n${recalled
-              .map((r) => `- ${r.content}`)
-              .join("\n")}`
-          : "You have no relevant memories yet.";
-      const { text: raw } = await callBedrock(
-        [
-          "You are the voice of a live memory-graph demo. Reply in EXACTLY ONE short sentence,",
-          "20 words maximum, conversational and specific.",
-          "HARD RULES:",
-          "- If the user is TELLING you something, acknowledge that specific fact naturally (it",
-          "  is being saved right now) and, when a remembered fact below relates to it, connect",
-          "  the two. Do NOT say you have not learned it; they just told you.",
-          "- If the user is ASKING something, answer only from the remembered facts, quoting",
-          "  their real values verbatim. Only when they ask for a fact genuinely absent below",
-          "  may you say you have not learned it yet.",
-          "- NEVER guess, NEVER fabricate, NEVER write placeholder text or brackets.",
-          "- Older corrected values are replaced, not kept: if asked for a previous value that",
-          "  is not below, say you keep only the corrected version and give the current one.",
-          "- No markdown, no lists, no preamble.",
-          memoryContext,
-        ].join("\n"),
-        [{ role: "user", content: text.trim() }]
+      const said = await exploreAnswer(
+        text.trim(),
+        recalled.map((r) => ({ content: r.content, by: whoSaid(nodes.find((n) => n.id === r.id)) }))
       );
-      // Keep it snappy no matter what the model does: first sentence, capped.
-      const first = raw.split(/(?<=[.!?])\s+/)[0] ?? raw;
-      response = first.length > 180 ? `${first.slice(0, 179)}…` : first;
+      response = said.answer;
+      used = said.used;
     } catch (err) {
       console.error("explore reply generation failed:", err);
     }
   }
 
   return respond(200, {
-    recalled,
+    recalled: recalled.map((r, i) => ({ ...r, used: used?.includes(i) ?? null })),
     response,
     nodes,
     edges: await relations,
@@ -790,34 +790,34 @@ async function handleExplore(
 const PERSONAS: Record<string, Array<{ content: string; memory_type: string; tags: string[] }>> = {
   developer: [
     {
-      content: "I use MongoDB and Express.js for my backend projects",
+      content: "The user uses MongoDB and Express.js for backend projects",
       memory_type: "semantic",
       tags: ["preference", "tech-stack"],
     },
     {
-      content: "I prefer TypeScript over JavaScript for all new projects",
+      content: "The user prefers TypeScript over JavaScript for all new projects",
       memory_type: "semantic",
       tags: ["preference", "language"],
     },
     {
       content:
-        "I'm building an e-commerce platform with product listings, cart, and Stripe checkout",
+        "The user built an online shop with product listings, a cart and Stripe checkout last year",
       memory_type: "semantic",
       tags: ["project", "e-commerce"],
     },
     {
-      content: "I use VS Code with vim keybindings and the GitHub Dark theme",
+      content: "The user works in VS Code with vim keybindings and the GitHub Dark theme",
       memory_type: "semantic",
       tags: ["preference", "editor"],
     },
     {
-      content: "I deploy to AWS using Docker containers on ECS Fargate",
+      content: "The user deploys to AWS with Docker containers on ECS Fargate",
       memory_type: "procedural",
       tags: ["deployment", "aws"],
     },
     {
       content:
-        "Last time I used Firebase it was terrible, the billing was unpredictable and queries were limited",
+        "Firebase went badly for the user: the billing was unpredictable and queries were limited",
       memory_type: "anti_pattern",
       tags: ["pain", "firebase"],
     },
@@ -825,70 +825,70 @@ const PERSONAS: Record<string, Array<{ content: string; memory_type: string; tag
   student: [
     {
       content:
-        "I'm a CS student studying machine learning and neural networks",
+        "The user is a computer science student who studies machine learning and neural networks",
       memory_type: "semantic",
       tags: ["education", "ml"],
     },
     {
-      content: "I use Python and Jupyter notebooks for all my coursework",
+      content: "The user uses Python and Jupyter notebooks for all coursework",
       memory_type: "semantic",
       tags: ["preference", "tools"],
     },
     {
-      content: "My thesis project is on transformer attention mechanisms",
+      content: "The user's thesis is about transformer attention mechanisms",
       memory_type: "semantic",
       tags: ["project", "research"],
     },
     {
       content:
-        "I prefer PyTorch over TensorFlow, the debugging is much easier",
+        "The user prefers PyTorch over TensorFlow because debugging is much easier",
       memory_type: "semantic",
       tags: ["preference", "framework"],
     },
     {
-      content: "I use a MacBook Pro and develop in VS Code",
+      content: "The user works on a MacBook Pro in VS Code",
       memory_type: "semantic",
       tags: ["preference", "hardware"],
     },
     {
       content:
-        "I had a bad experience with Google Colab, it kept disconnecting during long training runs",
+        "Google Colab went badly for the user: it kept disconnecting during long training runs",
       memory_type: "anti_pattern",
       tags: ["pain", "colab"],
     },
   ],
   pm: [
     {
-      content: "I manage a B2B SaaS product for HR analytics",
+      content: "The user manages a B2B product for HR analytics",
       memory_type: "semantic",
       tags: ["project", "product"],
     },
     {
       content:
-        "We use Agile with 2-week sprints and Jira for tracking",
+        "The user's team works in sprints of two weeks and tracks them in Jira",
       memory_type: "procedural",
       tags: ["process", "agile"],
     },
     {
       content:
-        "Our tech stack is React frontend, Node.js backend, PostgreSQL database",
+        "The user's product has a React frontend, a Node.js backend and a PostgreSQL database",
       memory_type: "semantic",
       tags: ["tech-stack"],
     },
     {
       content:
-        "We're targeting enterprise customers with 500+ employees",
+        "The user's product targets companies with 500 or more employees",
       memory_type: "semantic",
       tags: ["business", "target-market"],
     },
     {
-      content: "I use Figma for wireframes and Amplitude for analytics",
+      content: "The user draws wireframes in Figma and uses Amplitude for analytics",
       memory_type: "semantic",
       tags: ["tools"],
     },
     {
       content:
-        "We tried Mixpanel before and the pricing model was confusing, so we switched to Amplitude",
+        "The user's team tried Mixpanel, found its pricing confusing and switched to Amplitude",
       memory_type: "anti_pattern",
       tags: ["pain", "analytics"],
     },
@@ -987,10 +987,11 @@ async function handlePeopleAsk(
     `If ${PEOPLE[person]} tells you something, confirm that one thing.`,
     "If you are asked something, answer only from the memories below. If they do not hold the",
     "answer, say that you do not know. Never guess, and never tell what to do about it.",
+    "Each memory has the time it was learned. If two disagree, the later one holds.",
     `"The user" in a memory is ${PEOPLE[person]}.`,
     "",
     "Memories:",
-    received.length ? received.map((m) => `- ${m.content}`).join("\n") : "(none)",
+    memoryLines(received),
   ].join("\n");
 
   // Whose memory each one is comes from the account's own list, not from the
@@ -1313,6 +1314,43 @@ async function handleAgentFileAsk(
   });
 }
 
+// A model reads both answers and says which one is better for this repository. It
+// does not know which is which. This is a request of its own, so the answers are
+// on the page before it starts and stay there if it fails. The answers come back
+// from the browser and are used for nothing but this.
+const AGENT_FILE_ANSWER_MAX = 8000;
+
+async function handleAgentFileJudge(
+  req: { prompt?: unknown; preset?: unknown; file?: unknown; answers?: unknown; first?: unknown },
+  ip: string
+): Promise<LambdaResponse> {
+  const task = typeof req.prompt === "string" ? req.prompt.trim() : "";
+  const presetKey = typeof req.preset === "string" ? req.preset : "";
+  const preset = Object.hasOwn(AGENT_FILE_PRESETS, presetKey) ? AGENT_FILE_PRESETS[presetKey] : undefined;
+  const file = preset ? preset.text : typeof req.file === "string" ? req.file : "";
+  const { whole, memory } = (req.answers ?? {}) as Record<string, unknown>;
+  const usable = (a: unknown): a is string =>
+    typeof a === "string" && a.trim().length > 0 && a.length <= AGENT_FILE_ANSWER_MAX;
+  if (task.length < 4 || task.length > 600 || file.trim().length < AGENT_FILE_MIN || file.length > AGENT_FILE_MAX) {
+    return jsonResult(400, { error: "A file and a task of 4 to 600 characters are required." });
+  }
+  if (!usable(whole) || !usable(memory)) {
+    return jsonResult(400, { error: `Two answers of at most ${AGENT_FILE_ANSWER_MAX} characters are required.` });
+  }
+  if (!(await checkRateLimit(ip, "af-judge", AGENT_FILE_ASKS_PER_HOUR))) {
+    return jsonResult(429, { error: "The limit of verdicts for this hour is reached. The two answers above still stand." });
+  }
+  // The order can be given, so a test can ask for both.
+  const first = req.first === "whole" || req.first === "memory" ? req.first : Math.random() < 0.5 ? "whole" : "memory";
+  const verdict = await agentFileSide(
+    "judge",
+    judgeAnswers({ repository: preset?.repository ?? "", file, task, answers: { whole, memory }, first })
+  );
+  return "error" in verdict
+    ? jsonResult(502, { error: "The comparison by a model did not come through. Both answers still stand." })
+    : jsonResult(200, verdict);
+}
+
 // ---------------------------------------------------------------------------
 // Long conversation demo: one question, answered from the whole conversation and
 // from the memories of it. The conversation is held here, a request brings only
@@ -1464,6 +1502,11 @@ export const handler = async (
 
     if (method === "POST" && path === "/api/agent-file/ask") {
       const result = await handleAgentFileAsk(body, secrets, clientIp);
+      return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
+    }
+
+    if (method === "POST" && path === "/api/agent-file/judge") {
+      const result = await handleAgentFileJudge(body, clientIp);
       return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
     }
 

@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect } from 'react'
 import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom'
 import Landing from './pages/Landing'
+import { NOT_FOUND_TITLE, TITLES } from './data/titles'
 
 // Explicit GA4 page_view per SPA route change, so /chat and /graph views are
 // tracked regardless of the property's Enhanced Measurement setting.
@@ -12,6 +13,7 @@ declare global {
 function RouteTracker() {
   const location = useLocation()
   useEffect(() => {
+    document.title = TITLES[location.pathname.replace(/(.)\/$/, '$1')] ?? NOT_FOUND_TITLE
     window.gtag?.('event', 'page_view', {
       page_path: location.pathname + location.search,
       page_location: window.location.href,
@@ -30,8 +32,8 @@ const LongConversation = lazy(() => import('./pages/LongConversation'))
 
 function PageLoader() {
   return (
-    <div className="flex h-screen items-center justify-center bg-zinc-950">
-      <div className="h-6 w-6 animate-spin rounded-full border-2 border-zinc-700 border-t-emerald-500" />
+    <div role="status" aria-label="Loading the demo" className="flex h-screen items-center justify-center bg-zinc-950">
+      <div className="h-6 w-6 motion-safe:animate-spin rounded-full border-2 border-zinc-700 border-t-emerald-500" />
     </div>
   )
 }

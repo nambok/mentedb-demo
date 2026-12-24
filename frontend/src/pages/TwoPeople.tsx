@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { ArrowLeft, Check, Loader2, RotateCcw, Users } from 'lucide-react'
 import PersonPanel, { type Told, type Turn } from '../components/PersonPanel'
+import { CARD, Failed, Page, SECONDARY } from '../components/ui'
 import { askAs, shareFact, type Memory, type PersonId } from '../lib/api'
 import { watchMemories } from '../lib/watchMemories'
 import { PEOPLE, PERSON_IDS, type StepKind } from '../data/twoPeople'
@@ -110,92 +109,57 @@ export default function TwoPeople() {
     }
   }
 
+  const started = shared !== 'no' || PERSON_IDS.some((id) => turns[id].length > 0)
+
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      <header className="mx-auto flex max-w-6xl items-center justify-between px-4 py-6 2xl:max-w-[1440px]">
-        <Link
-          to="/"
-          className="inline-flex items-center gap-1.5 text-sm text-zinc-400 transition-colors hover:text-zinc-200"
-        >
-          <ArrowLeft size={15} /> All demos
-        </Link>
-        <a href="https://mentedb.com" className="text-sm font-semibold text-zinc-300 hover:text-emerald-400">
-          MenteDB
-        </a>
-      </header>
-
-      <main className="mx-auto max-w-6xl px-4 pb-24 pt-2 2xl:max-w-[1440px]">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="max-w-2xl">
-            <h1 className="text-3xl font-bold tracking-tight">Two people, one agent</h1>
-            <p className="mt-3 text-zinc-400">
-              Maya and Tom talk to the same agent. What each of them says is saved for them alone. The
-              agent sees one message at a time and no chat history, so all it knows about them comes from
-              memory. Below each chat you see exactly which memories it received.
-            </p>
-          </div>
-          <button
-            onClick={startOver}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-sm text-zinc-300 transition-colors hover:text-zinc-100"
-          >
-            <RotateCcw size={13} /> Start over
+    <Page
+      title="Two people, one agent"
+      about="Maya and Tom talk to the same agent. What one of them says is saved for that person alone. The agent gets one message at a time and no chat history, so all it knows comes from memory."
+      aside={
+        started && (
+          <button onClick={startOver} className={SECONDARY}>
+            Start over
           </button>
-        </div>
-
+        )
+      }
+    >
+      <div className="mt-7 grid items-start gap-4 md:grid-cols-2">
         <section
           aria-labelledby="shared-title"
-          className="mt-8 flex flex-col gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/[0.06] p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5"
+          className={`${CARD} flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between md:col-span-2`}
         >
-          <div className="flex items-start gap-3">
-            <Users size={18} className="mt-0.5 shrink-0 text-emerald-400" aria-hidden />
-            <div>
-              <h2 id="shared-title" className="text-sm font-semibold text-zinc-100">
-                A fact for both
-              </h2>
-              <p role="status" className="mt-0.5 text-sm text-zinc-400">
-                {shared === 'saved'
-                  ? `Saved without a user: ${sharedFact}`
-                  : 'Saved without a user, it belongs to the agent, so both people get it.'}
-              </p>
-              {sharedError && (
-                <p role="alert" className="mt-1 text-sm text-red-300">
-                  {sharedError}
-                </p>
-              )}
-            </div>
+          <div>
+            <h2 id="shared-title" className="font-semibold">
+              A fact for both
+            </h2>
+            <p role="status" className="mt-0.5 text-sm text-zinc-400">
+              {shared === 'saved' ? sharedFact : 'Saved for the agent and not for one person, so it reaches Maya and Tom.'}
+            </p>
+            {sharedError && <Failed>{sharedError}</Failed>}
           </div>
-          <button
-            onClick={share}
-            disabled={shared !== 'no'}
-            className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2 text-sm font-medium text-zinc-950 transition-colors enabled:cursor-pointer enabled:hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-emerald-500/20 disabled:text-emerald-200"
-          >
-            {shared === 'saving' && <Loader2 size={14} className="animate-spin" aria-hidden />}
-            {shared === 'saved' && <Check size={14} aria-hidden />}
+          <button onClick={share} disabled={shared !== 'no'} className={SECONDARY}>
             {shared === 'saved' ? 'Saved for both' : shared === 'saving' ? 'Saving' : 'Save the team dinner for both'}
           </button>
         </section>
-
-        <div className="mt-6 grid items-start gap-6 md:grid-cols-2">
-          {PERSON_IDS.map((id) => (
-            <PersonPanel
-              key={`${sessionId}-${id}`}
-              person={PEOPLE[id]}
-              turns={turns[id]}
-              busy={busy[id]}
-              told={told[id]}
-              otherTold={told[PEOPLE[id].other]}
-              shared={shared}
-              saved={memories.filter((m) => m.person === id)}
-              onSend={(message, kind) => void send(id, message, kind)}
-            />
-          ))}
-        </div>
-
-        <p className="mt-8 text-xs text-zinc-500">
-          Maya and Tom are made up. Their memories stay in this browser session and are kept for about
-          3 hours.
-        </p>
-      </main>
-    </div>
+        {PERSON_IDS.map((id) => (
+          <PersonPanel
+            key={`${sessionId}-${id}`}
+            person={PEOPLE[id]}
+            turns={turns[id]}
+            busy={busy[id]}
+            told={told[id]}
+            otherTold={told[PEOPLE[id].other]}
+            shared={shared}
+            sharedFact={sharedFact}
+            saved={memories.filter((m) => m.person === id)}
+            onSend={(message, kind) => void send(id, message, kind)}
+          />
+        ))}
+      </div>
+      <p className="mt-10 max-w-3xl text-sm text-zinc-400">
+        Maya and Tom are made up. The answers come from Amazon Nova Lite. No other visitor sees these memories, and they are
+        kept for about 3 hours.
+      </p>
+    </Page>
   )
 }

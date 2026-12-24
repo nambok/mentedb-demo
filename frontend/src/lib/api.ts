@@ -12,20 +12,14 @@ export interface ChatRequest {
 export interface ChatResponse {
   response: string;
   model: string;
+  /** Tokens the model was sent, as it counted them. */
+  input_tokens: number;
   memories_used: Array<{
     content: string;
-    relevance: number | null;
     type: string;
-    is_new?: boolean;
-    from_cache?: boolean;
-    health?: number;
-    scope?: string;
     /** Why the engine sent it, when it says so. */
-    reason?: string | null;
-    tags?: string[];
+    reason: string | null;
   }>;
-  interference?: Array<{ memory_a: string; memory_b: string; similarity: number; disambiguation: string }>;
-  stream_alerts?: Array<{ kind: string; ai_said?: string; stored?: string; summary?: string; old?: string; new?: string }>;
   turn_id: number;
 }
 
@@ -152,7 +146,13 @@ export interface GraphEdgeT {
 }
 
 export interface ExploreResponse {
-  recalled: Array<{ content: string; relevance: number; id: string | null; memory_type?: string }>;
+  recalled: Array<{
+    content: string;
+    id: string | null;
+    memory_type?: string;
+    /** Whether the answer rests on it, as the model says; null when it did not. */
+    used: boolean | null;
+  }>;
   response?: string | null;
   nodes: GraphNodeT[];
   edges: GraphEdgeT[];
@@ -259,6 +259,34 @@ export async function askAgentFile(req: {
     const err = await res.json().catch(() => ({ error: 'Ask failed' }));
     throw new Error(err.error || `HTTP ${res.status}`);
   }
+  return res.json();
+}
+
+export interface JudgedSide {
+  followed: boolean;
+  /** Words from the answer, null when it says nothing about the rule. */
+  proof: string | null;
+}
+
+/** What a model thinks of the two answers. It does not know which is which. */
+export interface Judgement {
+  model: string;
+  scores: { whole: number; memory: number };
+  rules: Array<{ rule: string; whole: JudgedSide; memory: JudgedSide }>;
+  difference: string;
+}
+
+export async function judgeAgentFile(
+  req: { prompt: string; preset?: string; file?: string; answers: { whole: string; memory: string } },
+  signal: AbortSignal
+): Promise<Judgement> {
+  const res = await fetch(`${BASE}/api/agent-file/judge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw await readError(res, 'The comparison by a model did not come through. Both answers still stand.');
   return res.json();
 }
 

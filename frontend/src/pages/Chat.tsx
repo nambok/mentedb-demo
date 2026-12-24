@@ -1,382 +1,427 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { Brain, Send, RefreshCw } from 'lucide-react';
-import ChatPanel, { type ChatMessage } from '../components/ChatPanel';
-import MemoryFeed, { type Replacement } from '../components/MemoryFeed';
-import MemoryDrawer from '../components/MemoryDrawer';
-import ScenarioPlayer from '../components/ScenarioPlayer';
-import Header from '../components/Header';
-import { sendChat, getMemories, resetSession, seedPersona, type ChatResponse, type Memory } from '../lib/api';
-import { watchMemories, type SaveState } from '../lib/watchMemories';
-import { personaScenarios } from '../data/scenarios';
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  AnswerCard,
+  AnswerToCome,
+  CARD,
+  Change,
+  Choice,
+  FIELD,
+  Failed,
+  LINK,
+  Markdown,
+  PRIMARY,
+  Page,
+  SECONDARY,
+} from '../components/ui'
+import { NUM, count } from '../lib/format'
+import MemoryList from '../components/MemoryList'
+import { REASON_LABEL } from '../data/memoryTypes'
+import { PERSONAS, type PersonaId } from '../data/scenarios'
+import { getMemories, seedPersona, sendChat, type ChatResponse, type Memory } from '../lib/api'
+import { watchMemories, type SaveState } from '../lib/watchMemories'
 
-function errorText(err: unknown): string {
-  return err instanceof Error && err.message ? err.message : 'Something went wrong. Please try again.';
+const messageOf = (err: unknown) =>
+  err instanceof Error && err.message ? err.message : 'Something went wrong. Please try again.'
+
+type SideResult = ChatResponse | { error: string }
+const isAnswer = (side: SideResult | undefined): side is ChatResponse => !!side && !('error' in side)
+
+interface Turn {
+  id: string
+  conversation: string
+  message: string
+  without?: SideResult
+  with?: SideResult
+  save: SaveState
+  saved: Memory[]
 }
 
-interface Feed {
-  recalled: ChatResponse['memories_used'];
-  saveState: SaveState;
-  saved: Memory[];
-  replaced: Replacement[];
-  interference: NonNullable<ChatResponse['interference']>;
-  streamAlerts: NonNullable<ChatResponse['stream_alerts']>;
+/** Recalled memories shown at once, the rest on demand. */
+const SHOWN = 5
+
+const SAVE_NOTE: Record<SaveState, string> = {
+  idle: '',
+  saving: 'Reading your message for facts',
+  saved: '',
+  none: 'No new fact came out of this message.',
+  failed: 'What was saved could not be read just now.',
 }
 
-const EMPTY_FEED: Feed = {
-  recalled: [],
-  saveState: 'idle',
-  saved: [],
-  replaced: [],
-  interference: [],
-  streamAlerts: [],
-};
+/** One side's own part of the conversation: a side never sees what the other
+ *  one said, and a message it could not answer is left out. */
+function historyOf(turns: Turn[], side: 'with' | 'without') {
+  return turns.flatMap((t) => {
+    const answer = t[side]
+    return isAnswer(answer) && answer.response
+      ? [
+          { role: 'user' as const, content: t.message },
+          { role: 'assistant' as const, content: answer.response },
+        ]
+      : []
+  })
+}
+
+function Side({ memory, side, sent }: { memory?: boolean; side: SideResult | undefined; sent: string }) {
+  return (
+    <AnswerCard
+      title={memory ? 'With MenteDB' : 'Without memory'}
+      sent={isAnswer(side) && side.input_tokens ? `${sent}, ${NUM.format(side.input_tokens)} tokens` : sent}
+      memory={memory}
+    >
+      {!side ? (
+        <AnswerToCome label="Waiting for this answer" />
+      ) : isAnswer(side) ? (
+        <div className="mt-4">
+          <Markdown>{side.response || 'The model sent an empty answer.'}</Markdown>
+        </div>
+      ) : (
+        <Failed>{side.error}</Failed>
+      )}
+    </AnswerCard>
+  )
+}
+
+function Memories({ turn }: { turn: Turn }) {
+  if (!turn.with) return <p className="text-sm text-zinc-400">Looking through its memories</p>
+  if (!isAnswer(turn.with)) return null
+  const recalled = turn.with.memories_used.map((m) => ({ ...m, note: REASON_LABEL[m.reason ?? ''] }))
+  const replaced = turn.saved.flatMap((m) => m.replaces.map((old) => ({ id: old.id, before: old.content, now: m.content })))
+  return (
+    <div className="space-y-6">
+      {replaced.length > 0 && (
+        <section>
+          <h4 className="mb-2 text-sm font-semibold text-zinc-100">Replaced by your message</h4>
+          <div className="space-y-3">
+            {replaced.map((r) => (
+              <Change key={r.id} before={r.before} now={r.now} />
+            ))}
+          </div>
+        </section>
+      )}
+      <section role="status">
+        <h4 className="mb-2 text-sm font-semibold text-zinc-100">Saved from your message</h4>
+        {turn.saved.length > 0 ? (
+          <MemoryList animate items={turn.saved.map((m) => ({ id: m.id, content: m.content, type: m.memory_type }))} />
+        ) : (
+          <p className="text-sm text-zinc-400">{SAVE_NOTE[turn.save]}</p>
+        )}
+      </section>
+      <section>
+        <h4 className="mb-2 text-sm font-semibold text-zinc-100">
+          Recalled for the answer <span className="font-normal text-zinc-400">{recalled.length}</span>
+        </h4>
+        {recalled.length > 0 ? (
+          <>
+            <MemoryList items={recalled.slice(0, SHOWN)} />
+            {recalled.length > SHOWN && (
+              <details className="mt-3 text-sm">
+                <summary className="w-fit cursor-pointer text-zinc-400 hover:text-zinc-200">
+                  {recalled.length - SHOWN} more
+                </summary>
+                <div className="mt-3">
+                  <MemoryList items={recalled.slice(SHOWN)} />
+                </div>
+              </details>
+            )}
+          </>
+        ) : (
+          <p className="text-sm text-zinc-400">Nothing it knew fitted this message.</p>
+        )}
+      </section>
+    </div>
+  )
+}
 
 export default function Chat() {
-  const [sessionId, setSessionId] = useState(() => crypto.randomUUID());
-  // The memories belong to the session; each "New Session" in the chat is a new
-  // conversation of the same user.
-  const [conversationId, setConversationId] = useState<string>(() => crypto.randomUUID());
-  const [mode, setMode] = useState<'free' | 'guided'>('guided');
-  const [selectedPersona, setSelectedPersona] = useState('developer');
-  const [scenarioStep, setScenarioStep] = useState(0);
+  const [persona, setPersona] = useState<PersonaId>('developer')
+  const [sessionId, setSessionId] = useState<string>(() => crypto.randomUUID())
+  const [conversation, setConversation] = useState<string>(() => crypto.randomUUID())
+  const [turns, setTurns] = useState<Turn[]>([])
+  const [step, setStep] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const [input, setInput] = useState('')
 
-  // Single message list (includes session-break markers)
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-
-  // Track which session we're in (1-based). Session breaks increment this.
-  const [sessionNumber, setSessionNumber] = useState(1);
-
-  const [feed, setFeed] = useState<Feed>(EMPTY_FEED);
-  const [modelName, setModelName] = useState<string>('Amazon Nova Lite');
-
-  const [input, setInput] = useState('');
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  // What the engine holds for this session. `knownRef` is the same list for the
+  // What the engine holds for this session. The ref is the same list for the
   // callbacks, so the next look can tell which facts are new.
-  const [memories, setMemories] = useState<Memory[]>([]);
-  const knownRef = useRef<Memory[]>([]);
-  const replacedIdsRef = useRef(new Set<string>());
-  const [seededCount, setSeededCount] = useState(0);
-  const [seedError, setSeedError] = useState('');
-  const [seeding, setSeeding] = useState(true);
-  // Until the example memories are in, a new fact could not be told from them.
-  const busy = isLoading || seeding;
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
+  const [memories, setMemories] = useState<Memory[]>([])
+  const knownRef = useRef<Memory[]>([])
+  const [seeding, setSeeding] = useState(true)
+  const [seedError, setSeedError] = useState('')
 
-  // One watch at a time: a new message, a reset or leaving the page ends it.
-  const watchRef = useRef<AbortController | null>(null);
-  const sessionRef = useRef<string>(sessionId);
+  // Everything started in this session ends with it, and one look for new facts
+  // ends when the next message goes out.
+  const sessionRef = useRef<AbortController | null>(null)
+  const watchRef = useRef<AbortController | null>(null)
 
-  const showMemories = useCallback((all: Memory[]) => {
-    for (const m of all) for (const old of m.replaces) replacedIdsRef.current.add(old.id);
-    const current = all.filter(m => !replacedIdsRef.current.has(m.id));
-    knownRef.current = all;
-    setMemories(current);
-  }, []);
+  const show = useCallback((all: Memory[]) => {
+    const old = new Set([...knownRef.current, ...all].flatMap((m) => m.replaces.map((r) => r.id)))
+    // What was replaced is remembered here, a later look does not say it again.
+    const replaces = new Map(knownRef.current.map((m) => [m.id, m.replaces]))
+    knownRef.current = all.map((m) => (m.replaces.length ? m : { ...m, replaces: replaces.get(m.id) ?? [] }))
+    setMemories(knownRef.current.filter((m) => !old.has(m.id)))
+  }, [])
 
-  const loadPersona = useCallback(async (session: string, persona: string) => {
-    sessionRef.current = session;
-    watchRef.current?.abort();
-    replacedIdsRef.current = new Set();
-    knownRef.current = [];
-    setMemories([]);
-    setSeededCount(0);
-    setSeedError('');
-    setSeeding(persona !== 'fresh');
-    if (persona === 'fresh') return;
-    try {
-      await seedPersona(session, persona);
-      const mems = await getMemories(session);
-      if (sessionRef.current !== session) return;
-      showMemories(mems);
-      setSeededCount(mems.length);
-    } catch (err) {
-      if (sessionRef.current !== session) return;
-      setSeedError(err instanceof Error ? err.message : 'The example memories could not be loaded.');
-      throw err;
-    } finally {
-      if (sessionRef.current === session) setSeeding(false);
-    }
-  }, [showMemories]);
+  const begin = useCallback(
+    async (session: string, who: PersonaId) => {
+      sessionRef.current?.abort()
+      watchRef.current?.abort()
+      const controller = new AbortController()
+      sessionRef.current = controller
+      knownRef.current = []
+      setMemories([])
+      setSeedError('')
+      setSeeding(who !== 'fresh')
+      if (who === 'fresh') return
+      try {
+        await seedPersona(session, who)
+        const all = await getMemories(session, { signal: controller.signal })
+        if (!controller.signal.aborted) show(all)
+      } catch (err) {
+        if (!controller.signal.aborted) setSeedError(messageOf(err))
+      } finally {
+        if (!controller.signal.aborted) setSeeding(false)
+      }
+    },
+    [show],
+  )
 
-  // Seed the first persona on mount
+  const startedRef = useRef(false)
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    loadPersona(sessionId, selectedPersona).catch(() => {});
-    return () => watchRef.current?.abort();
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    if (!startedRef.current) {
+      startedRef.current = true
+      void begin(sessionId, persona)
+    }
+  }, [begin, sessionId, persona])
+  useEffect(
+    () => () => {
+      watchRef.current?.abort()
+    },
+    [],
+  )
 
-  const watchForSaved = useCallback(async (session: string) => {
-    watchRef.current?.abort();
-    const controller = new AbortController();
-    watchRef.current = controller;
-    const known = knownRef.current;
-    setFeed(prev => ({ ...prev, saveState: 'saving' }));
+  // A new session each time, so what one persona knows never reaches another.
+  const startOver = (who: PersonaId) => {
+    const session = crypto.randomUUID()
+    setSessionId(session)
+    setConversation(crypto.randomUUID())
+    setPersona(who)
+    setTurns([])
+    setStep(0)
+    setBusy(false)
+    setInput('')
+    void begin(session, who)
+  }
+
+  const newConversation = () => {
+    setConversation(crypto.randomUUID())
+    if (steps[step]?.kind === 'new') setStep(step + 1)
+  }
+
+  const send = async (raw: string, fromStep: boolean) => {
+    const message = raw.trim()
+    const signal = sessionRef.current?.signal
+    if (!message || busy || seeding || !signal || signal.aborted) return
+    watchRef.current?.abort()
+    const id: string = crypto.randomUUID()
+    const update = (change: Partial<Turn>) => {
+      if (!signal.aborted) setTurns((all) => all.map((t) => (t.id === id ? { ...t, ...change } : t)))
+    }
+    const before = turns.filter((t) => t.conversation === conversation)
+    const ask = async (side: 'with' | 'without') => {
+      let result: SideResult
+      try {
+        result = await sendChat({
+          messages: [...historyOf(before, side), { role: 'user', content: message }],
+          session_id: sessionId,
+          conversation_id: conversation,
+          mode: side === 'with' ? 'with_memory' : 'without_memory',
+        })
+      } catch (err) {
+        result = { error: messageOf(err) }
+      }
+      update({ [side]: result })
+      return isAnswer(result)
+    }
+
+    setBusy(true)
+    setInput('')
+    setTurns((all) => [...all, { id, conversation, message, save: 'idle', saved: [] }])
+    const known = knownRef.current
+    const [answered] = await Promise.all([ask('with'), ask('without')])
+    if (signal.aborted) return
+    setBusy(false)
+    if (!answered) return
+    if (fromStep) setStep((n) => n + 1)
+
+    const controller = new AbortController()
+    watchRef.current = controller
+    update({ save: 'saving' })
     try {
-      const saveState = await watchMemories({
-        sessionId: session,
+      const save = await watchMemories({
+        sessionId,
         known,
-        signal: controller.signal,
+        signal: AbortSignal.any([controller.signal, signal]),
         onChange: ({ memories: all, added }) => {
-          showMemories(all);
-          setFeed(prev => ({
-            ...prev,
-            saved: added,
-            replaced: added.flatMap(m => m.replaces.map(old => ({ old, next: m.content }))),
-          }));
+          show(all)
+          update({ saved: added })
         },
-      });
-      setFeed(prev => ({ ...prev, saveState }));
+      })
+      update({ save })
     } catch {
-      // Ended by the next message, a reset or leaving the page.
+      // Ended by the next message, by starting over or by leaving the page.
+      update({ save: 'idle' })
     }
-  }, [showMemories]);
+  }
 
-  // Get only messages from the current session (after the last session break)
-  const getCurrentSessionHistory = useCallback(() => {
-    const allMsgs = [...messages];
-    let lastBreakIdx = -1;
-    for (let i = allMsgs.length - 1; i >= 0; i--) {
-      if (allMsgs[i].role === 'session-break') {
-        lastBreakIdx = i;
-        break;
-      }
-    }
-    return allMsgs
-      .slice(lastBreakIdx + 1)
-      .filter(m => m.role === 'user' || m.role === 'assistant')
-      .map(m => ({ role: m.role as 'user' | 'assistant', content: m.content }));
-  }, [messages]);
-
-  const sendMessage = useCallback(async (text: string) => {
-    if (!text.trim() || busy) return;
-    watchRef.current?.abort();
-
-    const userMsg: ChatMessage = { role: 'user', content: text.trim() };
-    setMessages(prev => [...prev, userMsg]);
-    setIsLoading(true);
-    setInput('');
-
-    const history = [...getCurrentSessionHistory(), { role: 'user' as const, content: text.trim() }];
-
-    let answered = false;
-    try {
-      // Fire main (with_memory) request + counterfactual (without_memory) in parallel
-      const [mainResult, counterfactualResult] = await Promise.allSettled([
-        sendChat({ messages: history, session_id: sessionId, conversation_id: conversationId, mode: 'with_memory' }),
-        // Counterfactual: only the current message, no history, no memory
-        sendChat({ messages: [{ role: 'user', content: text.trim() }], session_id: sessionId, conversation_id: conversationId, mode: 'without_memory' }),
-      ]);
-
-      // The visitor started over while this was on its way.
-      if (sessionRef.current !== sessionId) return;
-
-      let assistantContent = '';
-      let counterfactual: string | undefined;
-
-      if (mainResult.status === 'fulfilled') {
-        const r = mainResult.value;
-        answered = true;
-        assistantContent = r.response ?? '';
-        setFeed({
-          ...EMPTY_FEED,
-          recalled: r.memories_used || [],
-          interference: r.interference || [],
-          streamAlerts: r.stream_alerts || [],
-        });
-        void watchForSaved(sessionId);
-        if (r.model) setModelName(r.model);
-      } else {
-        setFeed(EMPTY_FEED);
-        assistantContent = errorText(mainResult.reason);
-      }
-
-      if (counterfactualResult.status === 'fulfilled') {
-        counterfactual = counterfactualResult.value.response ?? '';
-      }
-
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'assistant',
-          content: assistantContent,
-          memoriesUsed: mainResult.status === 'fulfilled' ? (mainResult.value.memories_used ?? []) : [],
-          counterfactual,
-        },
-      ]);
-    } catch (err) {
-      setMessages(prev => [...prev, { role: 'assistant', content: errorText(err) }]);
-    }
-
-    setIsLoading(false);
-
-    if (mode === 'guided' && answered) {
-      setScenarioStep(prev => prev + 1);
-    }
-  }, [getCurrentSessionHistory, sessionId, conversationId, mode, busy, watchForSaved]);
-
-  const handleSessionBreak = useCallback(() => {
-    const newSessionNum = sessionNumber + 1;
-    setSessionNumber(newSessionNum);
-    setConversationId(crypto.randomUUID());
-    setMessages(prev => [
-      ...prev,
-      { role: 'session-break', content: `Session ${newSessionNum}` },
-    ]);
-    if (mode === 'guided') {
-      setScenarioStep(prev => prev + 1);
-    }
-  }, [sessionNumber, mode]);
-
-  // A fresh session each time, so replays and personas never mix and never
-  // pile up memories on the same agent.
-  const startOver = useCallback(async (persona: string) => {
-    resetSession(sessionId).catch(() => {});
-    const freshSession = crypto.randomUUID();
-    setSessionId(freshSession);
-    setConversationId(crypto.randomUUID());
-    setSelectedPersona(persona);
-    setMessages([]);
-    setIsLoading(false);
-    setFeed(EMPTY_FEED);
-    setScenarioStep(0);
-    setSessionNumber(1);
-    await loadPersona(freshSession, persona);
-  }, [sessionId, loadPersona]);
-
-  const handleReset = useCallback(() => {
-    startOver(selectedPersona).catch(() => {});
-  }, [startOver, selectedPersona]);
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    sendMessage(input);
-  };
-
-  const scenario = personaScenarios[selectedPersona] ?? personaScenarios.developer;
-
-  const personaLabels: Record<string, string> = {
-    developer: 'Software Developer',
-    student: 'CS Student',
-    pm: 'Product Manager',
-    fresh: 'Fresh Start',
-  };
-  const personaLabel = personaLabels[selectedPersona] ?? selectedPersona;
+  const { name, steps } = PERSONAS[persona]
+  const next = steps[step]
+  const newestFirst = [...turns].reverse()
+  const talking = turns.some((t) => t.conversation === conversation)
 
   return (
-    <div className="flex flex-col min-h-screen lg:h-screen lg:overflow-hidden">
-      <Header
-        selectedPersona={selectedPersona}
-        onSelectPersona={startOver}
-        mode={mode}
-        onToggleMode={() => setMode(m => (m === 'free' ? 'guided' : 'free'))}
-        onReset={handleReset}
-      />
-
-      {/* Seeded memory banner */}
-      {seedError && (
-        <div role="alert" className="shrink-0 mx-3 mt-2 flex items-center gap-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/20 text-xs text-red-300">
-          {seedError}
-          <button onClick={handleReset} className="ml-auto font-medium underline underline-offset-2 hover:text-red-200 cursor-pointer">
-            Try again
-          </button>
+    <Page
+      title="The same chat with and without memory"
+      about="Every message goes to the same model twice. One side also gets what MenteDB remembers about you. Tell it something, start a new conversation, and ask again."
+    >
+      <section aria-label="Who is talking, and what to say" className="mt-7">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <Choice
+            label="Who is talking"
+            options={Object.entries(PERSONAS).map(([id, p]) => ({ id: id as PersonaId, name: p.name }))}
+            value={persona}
+            onChange={startOver}
+          />
+          <p className="text-sm text-zinc-400">
+            {seeding
+              ? 'Loading what it already knows'
+              : persona === 'fresh'
+                ? 'It knows nothing about you yet.'
+                : `You talk as a ${name.toLowerCase()} whom it has met before.`}
+          </p>
         </div>
-      )}
-      {seededCount > 0 && (
-        <div className="shrink-0 mx-3 mt-2 flex items-center gap-2 px-3 py-2 rounded-lg bg-emerald-500/8 border border-emerald-500/20">
-          <Brain size={14} className="text-emerald-400 shrink-0" />
-          <span className="text-xs text-zinc-300">
-            The <span className="font-medium text-emerald-300">{personaLabel}</span> persona starts with <span className="font-medium text-emerald-400">{seededCount} example memories</span>
-          </span>
-          <button
-            onClick={() => setDrawerOpen(true)}
-            className="ml-auto shrink-0 text-[11px] font-medium text-emerald-400 hover:text-emerald-300 transition-colors cursor-pointer underline underline-offset-2"
+        {seedError && <Failed retry={() => startOver(persona)}>{seedError}</Failed>}
+
+        <div className={`${CARD} mt-4`}>
+          {next ? (
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <p className="text-sm text-zinc-400">
+                  Step {step + 1} of {steps.length}. {next.hint}
+                </p>
+                <p className="mt-1 text-lg font-semibold text-zinc-100">
+                  {next.kind === 'new' ? 'Start a new conversation' : next.message}
+                </p>
+              </div>
+              <button
+                onClick={() => (next.kind === 'new' ? newConversation() : void send(next.message, true))}
+                disabled={busy || seeding || !!seedError}
+                className={PRIMARY}
+              >
+                {busy ? 'Answering' : next.kind === 'new' ? 'Start it' : 'Send it'}
+              </button>
+            </div>
+          ) : (
+            <p className="text-zinc-200">That was the last step. Write something of your own, or choose somebody else.</p>
+          )}
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              void send(input, false)
+            }}
+            className="mt-4 flex flex-wrap gap-2 border-t border-zinc-800 pt-4 sm:flex-nowrap"
           >
-            View memory bank
-          </button>
+            <input
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              aria-label="Your own message"
+              maxLength={600}
+              placeholder="Or write something of your own"
+              className={FIELD}
+            />
+            <button type="submit" disabled={busy || seeding || !input.trim()} className={SECONDARY}>
+              Send
+            </button>
+            <button type="button" onClick={newConversation} disabled={busy || !talking} className={SECONDARY}>
+              New conversation
+            </button>
+          </form>
         </div>
+      </section>
+
+      {!talking && turns.length > 0 && (
+        <p role="status" className="mt-7 text-lg font-semibold text-emerald-300">
+          A new conversation. Both sides have lost the chat, and only MenteDB still has{' '}
+          {count(memories.length, 'memory', 'memories')}.
+        </p>
       )}
 
-      {/* Main content area */}
-      <div className="lg:flex-1 lg:min-h-0 flex flex-col lg:flex-row gap-3 p-3">
-        {/* Chat panel */}
-        <div className="h-[65vh] lg:h-auto lg:flex-1 lg:min-h-0">
-          <ChatPanel
-            title="MenteDB Demo"
-            subtitle="The same message to the same model, once without memory and once with it"
-            messages={messages}
-            isLoading={isLoading}
-            accentColor="emerald"
-            model={modelName}
-            sessionNumber={sessionNumber}
-          />
-        </div>
+      {turns.length === 0 && !seeding && memories.length > 0 && (
+        <section aria-labelledby="known" className="mt-8">
+          <h2 id="known" className="text-lg font-semibold">
+            What it already knows about you
+          </h2>
+          <div className="mt-4 [&_ul]:grid [&_ul]:gap-x-8 [&_ul]:gap-y-4 [&_ul]:space-y-0 sm:[&_ul]:grid-cols-2 lg:[&_ul]:grid-cols-3">
+            <MemoryList items={memories.map((m) => ({ id: m.id, content: m.content, type: m.memory_type }))} />
+          </div>
+        </section>
+      )}
 
-        {/* Memory feed sidebar */}
-        <div className="w-full lg:w-72 xl:w-80 shrink-0 h-72 lg:h-auto">
-          <MemoryFeed
-            {...feed}
-            totalMemories={memories.length}
-            avgHealth={memories.length ? memories.reduce((sum, m) => sum + m.health, 0) / memories.length : 0}
-            onViewMemories={() => setDrawerOpen(true)}
-          />
-        </div>
+      <div aria-live="polite" className="mt-8 space-y-12">
+        {newestFirst.map((t, i) => {
+          const inside = turns.filter((o) => o.conversation === t.conversation)
+          const place = inside.indexOf(t)
+          const recalled = isAnswer(t.with) ? t.with.memories_used.length : null
+          const history = place ? 'this conversation' : 'the message'
+          const opens = place === 0 && turns.indexOf(t) > 0
+          return (
+            <article key={t.id}>
+              <h2 className="text-lg font-semibold text-zinc-100">{t.message}</h2>
+              {opens && <p className="mt-1 text-sm text-zinc-400">The first message of a new conversation</p>}
+              <div className={`mt-4 grid items-start gap-4 md:grid-cols-2 ${i === 0 ? 'xl:grid-cols-[1fr_1fr_320px]' : ''}`}>
+                <Side side={t.without} sent={`Sent: ${history}`} />
+                <Side
+                  memory
+                  side={t.with}
+                  sent={recalled === null ? `Sent: ${history} and what fits it` : `Sent: ${history} and ${recalled ? count(recalled, 'memory', 'memories') : 'no memory'}`}
+                />
+                {i === 0 ? (
+                  <aside aria-label="What memory did" className="md:col-span-2 xl:col-span-1 xl:pl-2">
+                    <Memories turn={t} />
+                  </aside>
+                ) : (
+                  <details className="text-sm md:col-span-2">
+                    <summary className="w-fit cursor-pointer text-zinc-300 hover:text-zinc-100">What memory did here</summary>
+                    <div className="mt-4 max-w-2xl">
+                      <Memories turn={t} />
+                    </div>
+                  </details>
+                )}
+              </div>
+            </article>
+          )
+        })}
       </div>
 
-      {/* Bottom controls */}
-      <div className="sticky bottom-0 z-10 lg:static shrink-0 p-3 space-y-3 border-t border-zinc-800 bg-zinc-950">
-        {mode === 'guided' && (
-          <ScenarioPlayer
-            scenario={scenario}
-            currentStep={scenarioStep}
-            onSendStep={sendMessage}
-            onSessionBreak={handleSessionBreak}
-            isLoading={busy}
-          />
+      {turns.length > 0 && memories.length > 0 && (
+        <details className="mt-12 border-t border-zinc-800 pt-6">
+          <summary className="w-fit cursor-pointer text-lg font-semibold">
+            All it knows about you <span className="font-normal text-zinc-400">{memories.length}</span>
+          </summary>
+          <div className="mt-4 [&_ul]:grid [&_ul]:gap-x-8 [&_ul]:gap-y-4 [&_ul]:space-y-0 sm:[&_ul]:grid-cols-2 lg:[&_ul]:grid-cols-3">
+            <MemoryList items={memories.map((m) => ({ id: m.id, content: m.content, type: m.memory_type }))} />
+          </div>
+        </details>
+      )}
+
+      <p className="mt-10 max-w-3xl text-sm text-zinc-400">
+        The answers come from Amazon Nova Lite. The first memories are examples. The rest is saved from your messages, a
+        few seconds after each answer, and kept for about 3 hours.{' '}
+        {turns.length > 0 && (
+          <button onClick={() => startOver(persona)} className={LINK}>
+            Start over
+          </button>
         )}
-
-        <form onSubmit={handleSubmit} className="flex gap-2">
-          <button
-            type="button"
-            onClick={handleSessionBreak}
-            disabled={busy || messages.length === 0}
-            className="px-3 py-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-400 text-sm font-medium hover:bg-amber-500/20 transition-colors disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer flex items-center gap-1.5 shrink-0"
-            title="Start a new session: the chat is cleared, the memories stay"
-            aria-label="New session"
-          >
-            <RefreshCw size={13} />
-            <span className="hidden sm:inline">New Session</span>
-          </button>
-          <input
-            ref={inputRef}
-            type="text"
-            aria-label="Your message"
-            maxLength={600}
-            value={input}
-            onChange={e => setInput(e.target.value)}
-            placeholder={seeding ? 'Loading the example memories' : mode === 'guided' ? "Send the step above, or type your own message" : "Type a message"}
-            disabled={busy}
-            className="flex-1 px-4 py-2.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-emerald-500/50 disabled:opacity-50"
-          />
-          <button
-            type="submit"
-            disabled={busy || !input.trim()}
-            className="px-4 py-2.5 rounded-lg bg-emerald-600 text-white text-sm font-medium hover:bg-emerald-500 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer flex items-center gap-2"
-          >
-            <Send size={14} />
-            Send
-          </button>
-        </form>
-      </div>
-
-      <MemoryDrawer
-        open={drawerOpen}
-        onClose={closeDrawer}
-        memories={memories}
-      />
-    </div>
-  );
+      </p>
+    </Page>
+  )
 }

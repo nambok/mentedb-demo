@@ -1,256 +1,148 @@
-import { useEffect, useRef, useState } from 'react';
-import { Check, Loader2, Send } from 'lucide-react';
-import type { Memory, ReceivedMemory } from '../lib/api';
-import { memoryType } from '../data/memoryTypes';
-import { PEOPLE, type PersonScript, type StepKind } from '../data/twoPeople';
+import { useState } from 'react'
+import type { Memory, ReceivedMemory } from '../lib/api'
+import { PEOPLE, type PersonScript, type StepKind } from '../data/twoPeople'
+import MemoryList from './MemoryList'
+import { CARD, FIELD, Failed, SECONDARY, Suggestion } from './ui'
 
 export interface Turn {
-  message: string;
-  answer?: string;
-  error?: string;
-  memories: ReceivedMemory[];
+  message: string
+  answer?: string
+  error?: string
+  memories: ReceivedMemory[]
 }
 
 /** Whether a fact has been told, and whether it can be asked about. `late` is
  *  told but not seen in memory in time: the visitor may go on anyway. */
-export type Told = 'no' | 'saving' | 'saved' | 'late';
+export type Told = 'no' | 'saving' | 'saved' | 'late'
 
-const canAsk = (told: Told) => told === 'saved' || told === 'late';
+const canAsk = (told: Told) => told === 'saved' || told === 'late'
 
-function OwnerChip({ memory }: { memory: ReceivedMemory }) {
-  const { owner } = memory;
-  const look =
-    owner === 'shared'
-      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-      : owner
-        ? `${PEOPLE[owner].tone.border} ${PEOPLE[owner].tone.soft} ${PEOPLE[owner].tone.text}`
-        : 'border-zinc-700 bg-zinc-800 text-zinc-300';
-  const label =
-    owner === 'shared' ? 'Shared' : owner ? `Only ${PEOPLE[owner].name}` : memoryType(memory.type).label;
-  return (
-    <span className={`mr-2 rounded-full border px-2 py-0.5 text-[10px] font-medium ${look}`}>{label}</span>
-  );
-}
+const ownerOf = ({ owner }: ReceivedMemory) =>
+  owner === 'shared' ? 'for both' : owner ? `only ${PEOPLE[owner].name}'s` : undefined
 
 interface PersonPanelProps {
-  person: PersonScript;
-  turns: Turn[];
-  busy: boolean;
-  told: Told;
-  otherTold: Told;
-  shared: Told;
-  saved: Memory[];
-  onSend: (message: string, kind?: StepKind) => void;
+  person: PersonScript
+  turns: Turn[]
+  busy: boolean
+  told: Told
+  otherTold: Told
+  shared: Told
+  sharedFact: string
+  saved: Memory[]
+  onSend: (message: string, kind?: StepKind) => void
 }
 
-export default function PersonPanel({
-  person,
-  turns,
-  busy,
-  told,
-  otherTold,
-  shared,
-  saved,
-  onSend,
-}: PersonPanelProps) {
-  const [text, setText] = useState('');
-  const logRef = useRef<HTMLDivElement>(null);
-  const otherName = PEOPLE[person.other].name;
-  const last = turns[turns.length - 1];
-
-  useEffect(() => {
-    logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [turns]);
+export default function PersonPanel({ person, turns, busy, told, otherTold, shared, sharedFact, saved, onSend }: PersonPanelProps) {
+  const [text, setText] = useState('')
+  const { name } = person
 
   /** Why a step cannot be used yet, empty when it can. */
   const waitsFor = (kind: StepKind): string => {
-    if (kind === 'tell') return '';
+    if (kind === 'tell') return ''
     const [state, first] =
       kind === 'own'
-        ? [told, 'Tell the agent first']
+        ? [told, `after ${name} has said it`]
         : kind === 'other'
-          ? [otherTold, `${otherName} has to tell the agent first`]
-          : [shared, 'Save the fact for both first'];
-    if (canAsk(state)) return '';
-    return state === 'saving' ? 'Waiting until it is saved' : first;
-  };
+          ? [otherTold, `after ${PEOPLE[person.other].name} has said it`]
+          : [shared, 'after it is saved for both']
+    if (canAsk(state)) return ''
+    return state === 'saving' ? 'in a moment, it is being saved' : first
+  }
+
+  const known = [
+    ...saved.map((m) => ({ id: m.id, content: m.content, type: m.memory_type, note: `only ${name}'s` })),
+    ...(sharedFact ? [{ id: 'shared', content: sharedFact, type: 'semantic', note: 'for both' }] : []),
+  ]
 
   return (
-    <section
-      aria-labelledby={`${person.id}-title`}
-      className={`flex min-w-0 flex-col rounded-2xl border ${person.tone.border} bg-zinc-900/50 p-4 sm:p-5`}
-    >
-      <div className="flex items-center gap-3">
-        <span
-          aria-hidden
-          className={`flex h-9 w-9 items-center justify-center rounded-full text-sm font-bold ${person.tone.avatar}`}
-        >
-          {person.name[0]}
-        </span>
-        <div>
-          <h2 id={`${person.id}-title`} className="font-semibold text-zinc-100">
-            {person.name}
-          </h2>
-          <p className="text-xs text-zinc-400">Same agent, a user_id of {person.name}&apos;s own</p>
-        </div>
-      </div>
-
-      <ol className="mt-4 grid gap-2">
-        {person.steps.map((step, i) => {
-          const wait = waitsFor(step.kind);
-          const done = step.kind === 'tell' && told !== 'no';
-          const waitId = `${person.id}-${step.kind}-wait`;
-          return (
-            <li key={step.kind}>
-              <button
-                onClick={() => onSend(step.message, step.kind)}
-                disabled={busy || done || wait !== ''}
-                aria-describedby={wait ? waitId : undefined}
-                className="flex w-full items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-left transition-colors enabled:cursor-pointer enabled:hover:border-zinc-600 disabled:cursor-not-allowed"
-              >
-                <span
-                  className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[10px] font-semibold ${
-                    done ? 'border-emerald-500/50 text-emerald-400' : 'border-zinc-700 text-zinc-400'
-                  }`}
-                >
-                  {done ? <Check size={11} aria-label="Done" /> : i + 1}
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-[11px] text-zinc-400">
-                    {step.label}
-                    {wait && (
-                      <span id={waitId} className="text-amber-300/90">
-                        . {wait}
-                      </span>
-                    )}
-                  </span>
-                  <span className={`block text-sm ${wait || done ? 'text-zinc-500' : 'text-zinc-200'}`}>
-                    {step.message}
-                  </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ol>
-
-      <div role="status" className="mt-3 min-h-5 text-xs">
-        {told === 'saving' && (
-          <span className="flex items-center gap-1.5 text-zinc-400">
-            <Loader2 size={12} className="animate-spin" aria-hidden /> Saving what {person.name} said
-          </span>
-        )}
+    <section aria-labelledby={`${person.id}-title`} className={`${CARD} flex min-w-0 flex-col`}>
+      <h2 id={`${person.id}-title`} className={`text-xl font-semibold ${person.tone.text}`}>
+        {name}
+      </h2>
+      <div role="status" className="mt-3 min-h-16">
+        <h3 className="mb-2 text-sm text-zinc-400">What the agent can know when it talks to {name}</h3>
+        {known.length > 0 && <MemoryList items={known} animate />}
+        {told === 'saving' && <p className="mt-2 text-sm text-zinc-400 motion-safe:animate-pulse">Saving what {name} said</p>}
         {told === 'late' && (
-          <span className="text-amber-300">
+          <p className="mt-2 text-sm text-amber-200">
             Saving takes longer than usual. You can go on, but the agent may not have it yet.
-          </span>
-        )}
-        {told === 'saved' && saved.length > 0 && (
-          <span className={person.tone.text}>
-            Saved for {person.name} only:{' '}
-            <span className="text-zinc-300">{saved.map(m => m.content).join('; ')}</span>
-          </span>
-        )}
-      </div>
-
-      <div
-        ref={logRef}
-        role="log"
-        aria-label={`Conversation with ${person.name}`}
-        aria-busy={busy}
-        tabIndex={0}
-        className="mt-3 h-64 space-y-3 overflow-y-auto rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
-      >
-        {turns.length === 0 && (
-          <p className="flex h-full items-center justify-center text-center text-sm text-zinc-500">
-            Press a step above, or write as {person.name}
           </p>
         )}
-        {turns.map((turn, i) => (
-          <div key={i} className="space-y-2">
-            <p
-              className={`ml-auto w-fit max-w-[85%] rounded-xl px-3 py-2 text-sm break-words ${person.tone.soft} text-zinc-100`}
-            >
-              <span className="sr-only">{person.name}: </span>
-              {turn.message}
-            </p>
-            {turn.answer !== undefined && (
-              <p className="w-fit max-w-[85%] rounded-xl bg-zinc-800/80 px-3 py-2 text-sm break-words whitespace-pre-wrap text-zinc-200">
-                <span className="sr-only">Agent: </span>
-                {turn.answer || 'The agent gave no answer.'}
-              </p>
-            )}
-            {turn.error && (
-              <p
-                role="alert"
-                className="w-fit max-w-[85%] rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-300"
-              >
-                {turn.error}
-              </p>
-            )}
-            {turn.answer === undefined && !turn.error && (
-              <p className="flex items-center gap-1.5 text-xs text-zinc-400">
-                <Loader2 size={12} className="animate-spin" aria-hidden /> The agent is answering
-              </p>
-            )}
-          </div>
-        ))}
+        {told === 'no' && known.length === 0 && <p className="text-sm text-zinc-200">Nothing yet</p>}
       </div>
 
+      <ul className="mt-5 grid gap-2">
+        {person.steps.map((step) => {
+          const wait = waitsFor(step.kind)
+          return (
+            <li key={step.kind} className="grid">
+              <Suggestion
+                onClick={() => onSend(step.message, step.kind)}
+                disabled={busy || wait !== '' || (step.kind === 'tell' && told !== 'no')}
+              >
+                {step.message}
+                {wait && <span className="block text-xs text-zinc-400">You can ask {wait}</span>}
+              </Suggestion>
+            </li>
+          )
+        })}
+      </ul>
       <form
         className="mt-3 flex gap-2"
-        onSubmit={e => {
-          e.preventDefault();
-          if (busy || text.trim().length < 2) return;
-          onSend(text.trim());
-          setText('');
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (busy || text.trim().length < 2) return
+          onSend(text.trim())
+          setText('')
         }}
       >
         <input
           value={text}
-          onChange={e => setText(e.target.value)}
+          onChange={(e) => setText(e.target.value)}
           maxLength={400}
-          aria-label={`Write as ${person.name}`}
-          placeholder={`Write as ${person.name}`}
-          className={`min-w-0 flex-1 rounded-xl border border-zinc-800 bg-zinc-950/80 px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none ${person.tone.focus}`}
+          aria-label={`Write as ${name}`}
+          placeholder={`Or write as ${name}`}
+          className={FIELD}
         />
-        <button
-          type="submit"
-          disabled={busy || text.trim().length < 2}
-          aria-label={`Send as ${person.name}`}
-          className="shrink-0 cursor-pointer rounded-xl bg-emerald-500 px-4 text-zinc-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <Send size={15} />
+        <button type="submit" disabled={busy || text.trim().length < 2} aria-label={`Send as ${name}`} className={SECONDARY}>
+          Send
         </button>
       </form>
 
-      <div className="mt-4 border-t border-zinc-800 pt-4">
-        <h3 className="text-xs font-semibold text-emerald-400">Memories the agent received</h3>
-        {last?.answer !== undefined ? (
-          <>
-            <p className="mt-1 text-xs break-words text-zinc-400">For the message: {last.message}</p>
-            {last.memories.length === 0 ? (
-              <p className="mt-2 text-sm text-zinc-400">None.</p>
+      <ol aria-label={`Conversation with ${name}, the latest first`} aria-live="polite" className="mt-6 space-y-6">
+        {[...turns].reverse().map((turn, i) => (
+          <li key={turns.length - i} className="border-t border-zinc-800 pt-5">
+            <p className={`ml-auto w-fit max-w-[85%] break-words rounded-xl px-3 py-2 text-sm text-zinc-100 ${person.tone.soft}`}>
+              <span className="sr-only">{name}: </span>
+              {turn.message}
+            </p>
+            {turn.error ? (
+              <Failed>{turn.error}</Failed>
+            ) : turn.answer === undefined ? (
+              <p className="mt-3 text-sm text-zinc-400 motion-safe:animate-pulse">The agent is answering</p>
             ) : (
-              <ul className="mt-2 space-y-1.5">
-                {last.memories.map((m, i) => (
-                  <li
-                    key={m.id ?? i}
-                    className="rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2 text-sm break-words text-zinc-300"
-                  >
-                    <OwnerChip memory={m} />
-                    {m.content}
-                  </li>
-                ))}
-              </ul>
+              <>
+                <p className="mt-3 whitespace-pre-wrap break-words text-lg font-semibold text-zinc-50">
+                  <span className="sr-only">Agent: </span>
+                  {turn.answer || 'The agent gave no answer.'}
+                </p>
+                {turn.memories.length === 0 ? (
+                  <p className="mt-2 text-sm text-zinc-400">The agent got no memory for this.</p>
+                ) : (
+                  <details className="mt-2 text-sm" open={i === 0}>
+                    <summary className="w-fit cursor-pointer text-zinc-400 hover:text-zinc-200">
+                      Memories the agent got for this: {turn.memories.length}
+                    </summary>
+                    <div className="mt-3">
+                      <MemoryList items={turn.memories.map((m) => ({ ...m, note: ownerOf(m) }))} />
+                    </div>
+                  </details>
+                )}
+              </>
             )}
-          </>
-        ) : (
-          <p className="mt-1 text-xs text-zinc-500">
-            {busy ? 'Waiting for the answer' : 'They are listed here for the latest answer.'}
-          </p>
-        )}
-      </div>
+          </li>
+        ))}
+      </ol>
     </section>
-  );
+  )
 }
