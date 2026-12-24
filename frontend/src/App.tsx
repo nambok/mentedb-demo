@@ -20,8 +20,8 @@ function RouteTracker() {
   return null
 }
 
-// Lazy routes: the landing stays featherweight; the force-graph bundle only
-// loads when someone opens the explorer.
+// Lazy routes: the landing stays featherweight; a demo only loads when someone
+// opens it.
 const Chat = lazy(() => import('./pages/Chat'))
 const GraphExplorer = lazy(() => import('./pages/GraphExplorer'))
 const AgentFiles = lazy(() => import('./pages/AgentFiles'))

@@ -135,6 +135,12 @@ export interface GraphNodeT {
   memory_type: string;
   tags: string[];
   health?: number;
+  /** Microseconds since 1970, 0 when the engine did not say. */
+  created_at: number;
+  /** One of the demo's own starting facts. */
+  example: boolean;
+  /** Saved from this conversation; null when the engine did not say. */
+  yours: boolean | null;
 }
 
 export interface GraphEdgeT {
@@ -149,6 +155,8 @@ export interface ExploreResponse {
   response?: string | null;
   nodes: GraphNodeT[];
   edges: GraphEdgeT[];
+  /** False when the engine's list could not be read this time. */
+  listed: boolean;
 }
 
 /** Run arbitrary text through the real engine: extract, store, relate, recall.

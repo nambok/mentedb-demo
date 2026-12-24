@@ -383,33 +383,6 @@ function dedupeByContent<T extends { content?: string }>(items: T[]): T[] {
   return out;
 }
 
-// Significant words of a fact, dropping filler so paraphrases of the same thing
-// share a token set. "User is building a SaaS app called TaskPilot..." and
-// "TaskPilot is a SaaS app being built..." both reduce to {taskpilot, saas, ...}.
-function significantTokens(s: string): Set<string> {
-  const stop = new Set([
-    "user", "is", "are", "was", "the", "a", "an", "of", "to", "for", "with",
-    "and", "as", "in", "on", "at", "by", "building", "build", "built", "builds",
-    "being", "use", "uses", "using", "used", "prefer", "prefers", "preferred",
-    "app", "called", "their", "them", "they", "primary", "that", "this", "over",
-    "due", "its", "has", "have", "stack", "tech",
-  ]);
-  return new Set(
-    (s || "")
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .split(/\s+/)
-      .filter((t) => t.length > 1 && !stop.has(t))
-  );
-}
-
-function jaccard(a: Set<string>, b: Set<string>): number {
-  if (!a.size || !b.size) return 0;
-  let inter = 0;
-  for (const t of a) if (b.has(t)) inter++;
-  return inter / (a.size + b.size - inter);
-}
-
 async function handleChat(
   body: ChatRequest,
   secrets: Secrets
@@ -550,6 +523,7 @@ interface ListedMemory {
   tags?: string[];
   health?: number;
   created_at?: string;
+  provenance?: { session_id?: string | null } | null;
 }
 
 interface Replaced {
@@ -658,6 +632,13 @@ interface GraphNode {
   memory_type: string;
   tags: string[];
   health?: number;
+  /** Microseconds since 1970, 0 when not known. */
+  created_at: number;
+  /** One of our own starting facts, not something a visitor said. */
+  example: boolean;
+  /** Written by the conversation that asks, as the engine recorded it; null when
+   *  it did not say. */
+  yours: boolean | null;
 }
 
 interface ExploreEdge {
@@ -667,12 +648,12 @@ interface ExploreEdge {
   weight: number;
 }
 
-// Seeds for the SHARED graph explorer space: neutral, third-person facts (a
-// communal graph is nobody's first person), written to interlink with each
-// other and with the explorer's suggestion chips so relationships form fast.
+// Starting facts for the SHARED graph explorer space, stored when it is empty and
+// shown as examples: neutral, third-person (a communal graph is nobody's first
+// person). How they relate, and what replaces what, is left to the engine.
 const GRAPH_SEEDS: Array<{ content: string; memory_type: string; tags: string[] }> = [
   { content: "The team deploys every Friday afternoon and Sarah reviews each release", memory_type: "procedural", tags: ["team", "deploys"] },
-  { content: "TaskPilot is a sample SaaS project built with Next.js and Postgres", memory_type: "semantic", tags: ["taskpilot", "stack"] },
+  { content: "TaskPilot stores its data in MongoDB", memory_type: "semantic", tags: ["taskpilot", "database"] },
   { content: "TaskPilot moved from MongoDB to Postgres for relational queries", memory_type: "correction", tags: ["taskpilot", "database"] },
   { content: "Max is a golden retriever who is allergic to chicken", memory_type: "semantic", tags: ["pets"] },
   { content: "Standup happens at 9:30 on Tuesdays in the Denver office", memory_type: "semantic", tags: ["team", "schedule"] },
@@ -680,6 +661,52 @@ const GRAPH_SEEDS: Array<{ content: string; memory_type: string; tags: string[] 
   { content: "The staging environment runs in eu-west-1 behind a feature flag", memory_type: "semantic", tags: ["infra"] },
   { content: "The design system pairs an emerald accent with dark zinc surfaces", memory_type: "semantic", tags: ["design"] },
 ];
+const GRAPH_SEED_TEXTS = new Set(GRAPH_SEEDS.map((s) => s.content));
+
+// The relations of one memory, remembered for a short while: every visitor asks
+// for the same graph, and the links of a settled memory rarely change. Links of a
+// new memory are written a moment after it, so those are looked up again.
+const HOOD_SETTLED_MS = 60_000;
+const HOOD_NEW_MS = 2_000;
+const HOOD_PARALLEL = 10;
+const hoods = new Map<string, { at: number; edges: ExploreEdge[] }>();
+
+async function relationsOf(nodes: GraphNode[], secrets: Secrets): Promise<ExploreEdge[]> {
+  const now = Date.now();
+  for (const [id, h] of hoods) if (now - h.at > RETENTION_HOURS * 3_600_000) hoods.delete(id);
+  const due = nodes.filter((n) => {
+    const known = hoods.get(n.id);
+    const isNew = now - n.created_at / 1000 < 120_000;
+    return !known || now - known.at > (isNew ? HOOD_NEW_MS : HOOD_SETTLED_MS);
+  });
+  const next = async (): Promise<void> => {
+    for (let n = due.pop(); n; n = due.pop()) {
+      try {
+        const hood = (await mentedbRestGet(
+          secrets,
+          `/api/graph/neighborhood?id=${encodeURIComponent(n.id)}&depth=1`
+        )) as { edges?: ExploreEdge[] };
+        hoods.set(n.id, {
+          at: now,
+          edges: (hood.edges ?? []).map(({ source, target, type, weight }) => ({ source, target, type, weight })),
+        });
+      } catch (err) {
+        console.error("reading the relations of a memory failed:", err);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: HOOD_PARALLEL }, next));
+
+  // Only links between memories of this space, so nothing of another shows.
+  const ids = new Set(nodes.map((n) => n.id));
+  const edges = new Map<string, ExploreEdge>();
+  for (const n of nodes) {
+    for (const e of hoods.get(n.id)?.edges ?? []) {
+      if (ids.has(e.source) && ids.has(e.target)) edges.set(`${e.source}|${e.target}|${e.type}`, e);
+    }
+  }
+  return [...edges.values()];
+}
 
 async function handleExplore(
   body: { session_id?: string; text?: string; turn_id?: number; conversation_id?: string },
@@ -695,6 +722,7 @@ async function handleExplore(
 
   const agentId = agentIdFor(session_id);
   const project = `demo-${session_id}`;
+  const conversation = conversationFor(session_id, body.conversation_id);
 
   // 1. Run the text through the real pipeline in one engine call: recall now,
   // extraction, contradiction detection and storage behind the answer.
@@ -711,7 +739,7 @@ async function handleExplore(
         turn_id: body.turn_id ?? 1,
         project_context: project,
         agent_id: agentId,
-        session_id: conversationFor(session_id, body.conversation_id),
+        session_id: conversation,
       })) as typeof turn;
     } catch (err) {
       console.error("explore process_turn failed:", err);
@@ -730,16 +758,7 @@ async function handleExplore(
     const listed = (await mentedbRestGet(
       secrets,
       `/api/memories?agent_id=${agentId}&exclude_tag=turn&limit=100`
-    )) as {
-      memories?: Array<{
-        memory_id?: string;
-        id?: string;
-        content?: string;
-        memory_type?: string;
-        tags?: string[];
-        health?: number;
-      }>;
-    };
+    )) as { memories?: Array<ListedMemory & { id?: string }> };
     const raw = Array.isArray(listed.memories) ? listed.memories : [];
     const seen = new Set<string>();
     const out: GraphNode[] = [];
@@ -753,11 +772,17 @@ async function handleExplore(
         memory_type: m.memory_type ?? "semantic",
         tags: Array.isArray(m.tags) ? m.tags : [],
         health: m.health,
+        created_at: Number(m.created_at) || 0,
+        example: GRAPH_SEED_TEXTS.has(m.content ?? ""),
+        yours: m.provenance ? m.provenance.session_id === conversation : null,
       });
     }
     return out;
   };
   let nodes: GraphNode[] = [];
+  // Whether the list is what the engine holds now. A failed read must never look
+  // like an empty graph.
+  let listed = false;
   try {
     nodes = await listNodes();
     if (nodes.length === 0 && (!text || !text.trim())) {
@@ -772,8 +797,12 @@ async function handleExplore(
       });
       nodes = await listNodes();
     }
+    listed = true;
   } catch (err) {
     console.error("explore memory list failed:", err);
+    if (!text?.trim()) {
+      return respond(502, { error: "The shared graph could not be read. Please try again." });
+    }
   }
   const nodeIds = new Set(nodes.map((n) => n.id));
   const byContent = new Map(nodes.map((n) => [n.content.trim(), n.id]));
@@ -808,41 +837,16 @@ async function handleExplore(
         content: r.content,
         memory_type: r.memory_type,
         tags: [],
+        created_at: 0,
+        example: false,
+        yours: false,
       });
     }
   }
 
-  // 4. Typed edges around the memories this turn touched. Depth 1 per focus
-  // node, a handful of parallel lookups, edges filtered to this session's
-  // nodes so nothing leaks across sessions.
-  const focusIds = recalled.map((r) => r.id).filter((id): id is string => !!id && nodeIds.has(id));
-  // Fetch-only load (no turn): sample a random rotation of nodes so repeated
-  // polls progressively discover the whole space's edges instead of always
-  // fetching the same few neighborhoods. The client accumulates edges, so
-  // coverage converges within a few polls.
-  const sample = [...nodes]
-    .sort(() => Math.random() - 0.5)
-    .slice(0, 8)
-    .map((n) => n.id);
-  const uniqueFocus = [
-    ...new Set(focusIds.length > 0 ? [...focusIds, ...sample] : sample),
-  ].slice(0, 8);
-  const edgeKey = (e: ExploreEdge) => `${e.source}|${e.target}|${e.type}`;
-  const edges = new Map<string, ExploreEdge>();
-  await Promise.allSettled(
-    uniqueFocus.map(async (id) => {
-      const hood = (await mentedbRestGet(
-        secrets,
-        `/api/graph/neighborhood?id=${encodeURIComponent(id)}&depth=1`
-      )) as { edges?: Array<{ source: string; target: string; type: string; weight: number }> };
-      for (const e of hood.edges ?? []) {
-        if (nodeIds.has(e.source) && nodeIds.has(e.target)) {
-          const edge: ExploreEdge = { source: e.source, target: e.target, type: e.type, weight: e.weight };
-          edges.set(edgeKey(edge), edge);
-        }
-      }
-    })
-  );
+  // 4. The relations the engine recorded between these memories, with its own
+  // types and scores. Nothing is added from the wording.
+  const relations = relationsOf(nodes, secrets);
 
   // 5. A short grounded reply, so visitors see the brain AND the voice. Uses
   // the recalled memories as context; degrades to null if the model is down.
@@ -882,43 +886,12 @@ async function handleExplore(
     }
   }
 
-  // Similarity edges: the engine's typed edges accumulate asynchronously and
-  // sparsely, so on their own most memories would look like orphans. Compute
-  // honest lexical-similarity links (jaccard over significant tokens, top 3
-  // per node) so every memory visibly maps to its kin; typed engine edges
-  // take precedence on the same pair.
-  const pairKey = (a: string, b: string) => (a < b ? `${a}~${b}` : `${b}~${a}`);
-  const typedPairs = new Set([...edges.values()].map((e) => pairKey(e.source, e.target)));
-  const tokenSets = nodes.map((n) => ({ id: n.id, tokens: significantTokens(n.content) }));
-  const candidates: Array<{ a: string; b: string; sim: number }> = [];
-  for (let i = 0; i < tokenSets.length; i++) {
-    for (let j = i + 1; j < tokenSets.length; j++) {
-      const A = tokenSets[i];
-      const B = tokenSets[j];
-      if (!A.tokens.size || !B.tokens.size) continue;
-      const sim = jaccard(A.tokens, B.tokens);
-      if (sim >= 0.22 && !typedPairs.has(pairKey(A.id, B.id))) {
-        candidates.push({ a: A.id, b: B.id, sim });
-      }
-    }
-  }
-  candidates.sort((x, y) => y.sim - x.sim);
-  const perNode = new Map<string, number>();
-  for (const c of candidates) {
-    const ca = perNode.get(c.a) ?? 0;
-    const cb = perNode.get(c.b) ?? 0;
-    if (ca >= 3 || cb >= 3) continue;
-    perNode.set(c.a, ca + 1);
-    perNode.set(c.b, cb + 1);
-    const edge: ExploreEdge = { source: c.a, target: c.b, type: "similar", weight: c.sim };
-    edges.set(edgeKey(edge), edge);
-  }
-
   return respond(200, {
     recalled,
     response,
     nodes,
-    edges: [...edges.values()],
+    edges: await relations,
+    listed,
   });
 }
 
