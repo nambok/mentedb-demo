@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { motion, useReducedMotion } from 'framer-motion'
-import { MessageSquare, Share2, ArrowRight, FileText, Users } from 'lucide-react'
+import { MessageSquare, Share2, ArrowRight, FileText, Users, TrendingUp } from 'lucide-react'
 
 /** Mini preview for the agent files card: a heavy document collapsing into a
  *  thin green meter, the whole pitch in one glance. */
@@ -57,7 +57,7 @@ function GithubIcon({ size = 14 }: { size?: number }) {
 }
 
 // ---------------------------------------------------------------------------
-// demo.mentedb.com index: pick one of the four demos.
+// demo.mentedb.com index: pick one of the five demos.
 // Each card is a live, moving preview that wakes up on hover, not a screenshot.
 // ---------------------------------------------------------------------------
 
@@ -205,6 +205,30 @@ function MiniPeoplePreview({ active }: { active: boolean }) {
   )
 }
 
+/** What is sent with each message: one bar per session, growing without a
+ *  memory and level with one. A drawing, not data. */
+function MiniLongPreview({ active }: { active: boolean }) {
+  return (
+    <div className="flex h-full flex-col justify-end gap-3 px-6 pb-5" aria-hidden>
+      <div className="flex h-24 items-end gap-1.5">
+        {Array.from({ length: 12 }, (_, i) => (
+          <div key={i} className="relative h-full flex-1">
+            <div
+              className="absolute inset-x-0 bottom-0 rounded-t bg-zinc-700/70 transition-opacity duration-500"
+              style={{ height: `${10 + i * 8}%`, opacity: active ? 0.4 : 0.8 }}
+            />
+            <div className="absolute inset-x-0 bottom-0 h-[9%] rounded-t bg-emerald-500" />
+          </div>
+        ))}
+      </div>
+      <div className="flex justify-between text-[11px] text-zinc-400">
+        <span>everything, every time</span>
+        <span className="text-emerald-400">only what fits</span>
+      </div>
+    </div>
+  )
+}
+
 function DemoCard({
   to,
   icon,
@@ -296,7 +320,7 @@ export default function Landing() {
               Watch an AI actually remember
             </h1>
             <p className="mx-auto mt-3 max-w-md text-balance text-zinc-400">
-              Four ways to see MenteDB think. All run on the real engine, live.
+              Five ways to see MenteDB think. All run on the real engine, live.
             </p>
           </motion.div>
 
@@ -304,7 +328,7 @@ export default function Landing() {
             initial={{ opacity: 0, y: 18 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6, delay: 0.12, ease: [0.16, 1, 0.3, 1] }}
-            className="grid gap-6 sm:grid-cols-2 xl:grid-cols-4"
+            className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-5"
           >
             <DemoCard
               to="/chat"
@@ -333,6 +357,13 @@ export default function Landing() {
               title="Two People, One Agent"
               blurb="Two people talk to the same agent. Each gets their own memories back, never the other's, and both know what is shared."
               preview={(active) => <MiniPeoplePreview active={active} />}
+            />
+            <DemoCard
+              to="/long-conversation"
+              icon={<TrendingUp size={19} />}
+              title="One Long Conversation"
+              blurb="Six weeks with one agent. Ask it anything and compare the answers, tokens and cost with MenteDB and without."
+              preview={(active) => <MiniLongPreview active={active} />}
             />
           </motion.div>
         </main>

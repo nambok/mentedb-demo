@@ -240,3 +240,45 @@ export async function askAgentFile(req: {
   }
   return res.json();
 }
+
+// --- One long conversation ---
+
+export interface LongSide {
+  answer: string;
+  /** Tokens as the model counted them. */
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  model_seconds: number;
+}
+
+export interface LongMemorySide extends LongSide {
+  memory_seconds: number;
+  memories: Array<{ content: string; type: string; reason: string }>;
+}
+
+export interface LongAnswer {
+  model: string;
+  price_per_million: { input: number; output: number };
+  without: LongSide | { error: string };
+  with: LongMemorySide | { error: string };
+}
+
+export async function askLong(
+  req: {
+    session_id: string;
+    question: string;
+    new_conversation: boolean;
+    follows_up: Array<{ question: string; without: string; with: string }>;
+  },
+  signal: AbortSignal
+): Promise<LongAnswer> {
+  const res = await fetch(`${BASE}/api/long/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw await readError(res, 'Something went wrong. Please try again.');
+  return res.json();
+}

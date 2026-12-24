@@ -6,8 +6,8 @@
     "strict": true,
     "esModuleInterop": true,
     "outDir": "dist",
-    "rootDir": ".",
+    "rootDir": "../..",
     "skipLibCheck": true
   },
-  "include": ["*.ts"]
+  "include": ["*.ts", "scripts/*.ts"]
 }

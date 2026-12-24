@@ -7,10 +7,9 @@ import {
   UpdateItemCommand,
   GetItemCommand,
 } from "@aws-sdk/client-dynamodb";
-import {
-  BedrockRuntimeClient,
-  InvokeModelCommand,
-} from "@aws-sdk/client-bedrock-runtime";
+import { BEDROCK_MODEL_DISPLAY, callBedrock } from "./bedrock";
+import { LONG_AGENT_ID, answerLongQuestion, readLongQuestion } from "./longConversation";
+import { callTool, mentedbRestGet, uuidFrom, type MentedbAccess } from "./mentedb";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -73,16 +72,12 @@ interface LambdaResponse {
 // Secrets cache (cold-start singleton)
 // ---------------------------------------------------------------------------
 
-interface Secrets {
-  MENTEDB_API_KEY: string;
-  MENTEDB_API_URL: string;
-}
+type Secrets = MentedbAccess;
 
 let cachedSecrets: Secrets | null = null;
 
 const smClient = new SecretsManagerClient({});
 const ddbClient = new DynamoDBClient({});
-const bedrockClient = new BedrockRuntimeClient({ region: "us-east-1" });
 
 async function getSecrets(): Promise<Secrets> {
   if (cachedSecrets) return cachedSecrets;
@@ -208,20 +203,6 @@ async function checkRateLimit(
 // MenteDB helpers
 // ---------------------------------------------------------------------------
 
-import { createHash } from "crypto";
-
-// The same name always gives the same id.
-function uuidFrom(name: string): string {
-  const h = createHash("sha1").update(`mentedb-demo:${name}`).digest("hex");
-  return [
-    h.slice(0, 8),
-    h.slice(8, 12),
-    "5" + h.slice(13, 16),
-    ((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16).padStart(2, "0") + h.slice(18, 20),
-    h.slice(20, 32),
-  ].join("-");
-}
-
 // Deterministic agent id per demo session: with agent scoped retrieval on
 // the platform, each browser session only recalls its own memories plus
 // shared ones, so visitors stop seeing each other's test data.
@@ -267,100 +248,26 @@ function typeName(type: string | undefined): string {
   return (type ?? "unknown").replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
 }
 
+// Agents whose memories every visitor reads and no request may change: the preset
+// agent files and the long conversation. They are loaded from outside.
+const SHARED_AGENTS_ONLY_READ_BY = "get_injection_context";
+
+function isSharedAgent(agentId: unknown): boolean {
+  return (
+    agentId === LONG_AGENT_ID ||
+    Object.values(AGENT_FILE_PRESETS).some((p) => agentIdFor(p.agent_key) === agentId)
+  );
+}
+
 async function mentedbToolCall(
   secrets: Secrets,
   toolName: string,
   args: Record<string, unknown>
 ): Promise<unknown> {
-  const resp = await fetch(`${secrets.MENTEDB_API_URL}/mcp/v1/tools/call`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${secrets.MENTEDB_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ name: toolName, arguments: args }),
-  });
-
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`MenteDB ${toolName} failed (${resp.status}): ${text}`);
+  if (toolName !== SHARED_AGENTS_ONLY_READ_BY && isSharedAgent(args.agent_id)) {
+    throw new Error(`${toolName} refused: this agent is shared by all visitors`);
   }
-
-  const data = (await resp.json()) as {
-    content?: Array<{ type: string; text: string }>;
-  };
-
-  // MCP tool responses wrap result in content[0].text as a JSON string
-  const textContent = data.content?.find((c) => c.type === "text");
-  if (textContent) {
-    try {
-      return JSON.parse(textContent.text);
-    } catch {
-      return textContent.text;
-    }
-  }
-  return data;
-}
-
-async function mentedbRestGet(
-  secrets: Secrets,
-  path: string
-): Promise<unknown> {
-  const resp = await fetch(`${secrets.MENTEDB_API_URL}${path}`, {
-    method: "GET",
-    headers: {
-      Authorization: `Bearer ${secrets.MENTEDB_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-  });
-
-  if (!resp.ok) {
-    const text = await resp.text();
-    throw new Error(`MenteDB GET ${path} failed (${resp.status}): ${text}`);
-  }
-
-  return resp.json();
-}
-
-// ---------------------------------------------------------------------------
-// Bedrock (Amazon Nova Lite) helper
-// ---------------------------------------------------------------------------
-
-const BEDROCK_MODEL_ID = "amazon.nova-lite-v1:0";
-const BEDROCK_MODEL_DISPLAY = "Amazon Nova Lite";
-
-async function callBedrock(
-  systemPrompt: string,
-  messages: Array<{ role: string; content: string }>
-): Promise<string> {
-  const payload = {
-    system: [{ text: systemPrompt }],
-    messages: messages.map((m) => ({
-      role: m.role,
-      content: [{ text: m.content }],
-    })),
-    inferenceConfig: {
-      maxTokens: 1024,
-    },
-  };
-
-  const command = new InvokeModelCommand({
-    modelId: BEDROCK_MODEL_ID,
-    contentType: "application/json",
-    accept: "application/json",
-    body: new TextEncoder().encode(JSON.stringify(payload)),
-  });
-
-  const response = await bedrockClient.send(command);
-  const result = JSON.parse(new TextDecoder().decode(response.body)) as {
-    output: { message: { content: Array<{ text?: string }> } };
-  };
-
-  return (
-    (result.output?.message?.content ?? [])
-      .map((b) => b.text ?? "")
-      .join("") || ""
-  );
+  return callTool(secrets, toolName, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +408,7 @@ async function handleChat(
   }
 
   // 3. Call Bedrock
-  const responseText = await callBedrock(
+  const { text: responseText } = await callBedrock(
     systemPrompt,
     messages
   );
@@ -855,7 +762,7 @@ async function handleExplore(
               .map((r) => `- ${r.content}`)
               .join("\n")}`
           : "You have no relevant memories yet.";
-      const raw = await callBedrock(
+      const { text: raw } = await callBedrock(
         [
           "You are the voice of a live memory-graph demo. Reply in EXACTLY ONE short sentence,",
           "20 words maximum, conversational and specific.",
@@ -1148,7 +1055,7 @@ async function handlePeopleAsk(
   );
 
   return respond(200, {
-    response: answer,
+    response: answer.text,
     model: BEDROCK_MODEL_DISPLAY,
     memories: received.map((m) => {
       const owner = m.id ? ownerOf.get(m.id) : undefined;
@@ -1243,16 +1150,13 @@ async function* accountMemories(secrets: Secrets): AsyncGenerator<StoredMemory> 
 
 async function runDemoCleanup(secrets: Secrets): Promise<number> {
   const cutoffMicros = (Date.now() - RETENTION_HOURS * 3600 * 1000) * 1000;
-  // The seeded preset agent files are permanent fixtures of the demo, not
-  // visitor debris; retention must never sweep them (it did once, which
-  // left the agent files demo answering with zero receipts).
-  const presetAgents = new Set(
-    Object.values(AGENT_FILE_PRESETS).map((p) => agentIdFor(p.agent_key))
-  );
+  // The preset agent files and the long conversation are permanent fixtures of
+  // the demo, not visitor debris; retention must never sweep them (it did once,
+  // which left the agent files demo answering with zero receipts).
   const toDelete: string[] = [];
   try {
     for await (const m of accountMemories(secrets)) {
-      if (!m.id || typeof m.agent_id !== "string" || presetAgents.has(m.agent_id)) continue;
+      if (!m.id || typeof m.agent_id !== "string" || isSharedAgent(m.agent_id)) continue;
       const createdAt = Number(m.created_at);
       if (createdAt > 0 && createdAt < cutoffMicros) toDelete.push(m.id);
       if (toDelete.length >= CLEANUP_MAX_PER_RUN) break;
@@ -1390,7 +1294,7 @@ async function handleAgentFileAsk(
     "rules below exactly where they apply. Be concise: produce the artifact or " +
     "answer asked for, nothing else.\n\nRepository rules:\n" +
     rules.map((r) => `- ${r.content}`).join("\n");
-  const answer = await callBedrock(system, [{ role: "user", content: prompt }]);
+  const { text: answer } = await callBedrock(system, [{ role: "user", content: prompt }]);
 
   return jsonResult(200, {
     answer,
@@ -1399,6 +1303,37 @@ async function handleAgentFileAsk(
     file_tokens: fileTokens,
     model: BEDROCK_MODEL_DISPLAY,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Long conversation demo: one question, answered from the whole conversation and
+// from the memories of it. The conversation is held here, a request brings only
+// the question and the visitor's own last few.
+// ---------------------------------------------------------------------------
+
+// A question sends some 30,000 tokens to the model, so it gets a budget of its
+// own: per visitor, and for all of them together.
+const LONG_QUESTIONS_PER_HOUR = 20;
+const LONG_QUESTIONS_PER_HOUR_ALL = 600;
+
+async function handleLongAsk(
+  body: Record<string, unknown>,
+  secrets: Secrets,
+  ip: string
+): Promise<LambdaResponse> {
+  const question = readLongQuestion(body, validSession);
+  if (typeof question === "string") return respond(400, { error: question });
+  if (!(await checkRateLimit(ip, "long", LONG_QUESTIONS_PER_HOUR))) {
+    return respond(429, {
+      error: `This demo answers ${LONG_QUESTIONS_PER_HOUR} questions per hour for each visitor, because each one sends the whole conversation to the model. Please come back in an hour.`,
+    });
+  }
+  if (!(await checkRateLimit("all", "long", LONG_QUESTIONS_PER_HOUR_ALL))) {
+    return respond(429, {
+      error: "Many people are using this demo right now and its hourly limit is reached. Please try again later.",
+    });
+  }
+  return respond(200, await answerLongQuestion(secrets, question));
 }
 
 export const handler = async (
@@ -1521,6 +1456,11 @@ export const handler = async (
 
     if (method === "POST" && path === "/api/agent-file/ask") {
       const result = await handleAgentFileAsk(body, secrets);
+      return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
+    }
+
+    if (method === "POST" && path === "/api/long/ask") {
+      const result = await handleLongAsk(body, secrets, clientIp);
       return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
     }
 
