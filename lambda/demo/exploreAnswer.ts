@@ -34,7 +34,7 @@ export function explorePrompt(facts: ToldFact[]): string {
     "",
     '"kind": one word for what the message does. "news" when it tells you something, "question" when it wants something answered or told, "both" when it does both.',
     '"news": for "news" and "both". One short sentence to the visitor with what you know now. It is you who speaks, so turn the message around: what the visitor says with I, my, we and our becomes you and your. "I sold my boat" becomes "You sold your boat." Keep every name, number and date. When a fact below said otherwise about the same thing, add what it was before. Empty for "question".',
-    '"answer": for "question" and "both". At most two short sentences, from the facts below and nothing else, with their exact names, numbers and dates. When several facts answer it, name them all. When none answers it, say that this memory does not hold it yet. Never guess, and never mention fact numbers. Empty for "news".',
+    '"answer": for "question" and "both". At most two short sentences, from the facts below and nothing else, with their exact names, numbers and dates. When several facts answer it, name them all. When none answers it, say that this visitor has not told you that yet. Never guess, and never mention fact numbers. Empty for "news".',
     '"used": the numbers of the facts you needed for it, and no others.',
     "",
     "Plain words, no markdown.",

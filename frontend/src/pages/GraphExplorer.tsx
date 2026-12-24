@@ -21,6 +21,20 @@ const messageOf = (e: unknown) =>
   e instanceof Error && e.message ? e.message : 'The memory service did not answer. Please try again.'
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+/** The same visitor after a reload: what they told the graph stays theirs. */
+function thisVisit(): string {
+  const key = 'graph-visit'
+  try {
+    const known = sessionStorage.getItem(key)
+    if (known) return known
+    const id: string = crypto.randomUUID()
+    sessionStorage.setItem(key, id)
+    return id
+  } catch {
+    return crypto.randomUUID()
+  }
+}
+
 const whoseIs = (n: GraphNodeT) => (n.example ? 'example' : n.yours ? 'yours' : n.yours === false ? 'from a visitor' : '')
 
 type Graph = Pick<ExploreResponse, 'nodes' | 'edges'>
@@ -115,7 +129,7 @@ export default function GraphExplorer() {
   const [arrived, setArrived] = useState(0)
   const [said, setSaid] = useState<string[]>([])
   const [now, setNow] = useState(() => Date.now())
-  const [conversationId] = useState<string>(() => crypto.randomUUID())
+  const [conversationId] = useState<string>(thisVisit)
   const [start] = useState(() => Math.floor(Math.random() * PAIRS.length))
   const currentRef = useRef(0)
   const quietRef = useRef(true)
