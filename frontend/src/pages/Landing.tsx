@@ -132,8 +132,8 @@ export default function Landing() {
         </div>
 
         <p className="mt-10 max-w-3xl text-sm text-zinc-400">
-          The answers and numbers in the cards come from runs on December 24, 2026. Models answer a little differently each
-          time. What you tell the demos is kept for about 3 hours.
+          The answers and token counts in the cards come from runs on December 24, 2026, and the graph card shows example
+          facts. Models answer a little differently each time. What you tell the demos is kept for about 3 hours.
         </p>
       </main>
     </div>
