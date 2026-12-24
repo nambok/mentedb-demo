@@ -185,15 +185,26 @@ export interface AgentFileRule {
   content: string;
   type: string;
   reason: string;
-  score?: number;
 }
 
-export interface AgentFileAskResponse {
+export interface AgentFileSide {
   answer: string;
-  rules: AgentFileRule[];
-  mem_tokens: number;
-  file_tokens: number;
+  /** Tokens as the model counted them. */
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  model_seconds: number;
+}
+
+/** The same task answered twice, with the whole file and with only the rules
+ *  memory delivered. Either side can fail without the other. */
+export interface AgentFileAskResponse {
   model: string;
+  price_per_million: { input: number; output: number };
+  /** Null when the rules could not be looked up. */
+  rules: AgentFileRule[] | null;
+  whole: AgentFileSide | { error: string };
+  memory: (AgentFileSide & { memory_seconds: number }) | { error: string };
 }
 
 export interface IngestStatus {
@@ -235,7 +246,8 @@ export async function askAgentFile(req: {
   session_id: string;
   prompt: string;
   preset?: string;
-  file_tokens?: number;
+  /** The pasted file. The server keeps no copy of it. */
+  file?: string;
 }): Promise<AgentFileAskResponse> {
   const res = await fetch(`${BASE}/api/agent-file/ask`, {
     method: 'POST',

@@ -7,10 +7,8 @@ import {
   UpdateItemCommand,
   GetItemCommand,
 } from "@aws-sdk/client-dynamodb";
-import {
-  BedrockRuntimeClient,
-  InvokeModelCommand,
-} from "@aws-sdk/client-bedrock-runtime";
+import { AGENT_FILE_PRESETS, agentFilePrompt } from "./agentFiles";
+import { BEDROCK_MODEL_DISPLAY, PRICE_PER_MILLION, callBedrock } from "./bedrock";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -82,7 +80,6 @@ let cachedSecrets: Secrets | null = null;
 
 const smClient = new SecretsManagerClient({});
 const ddbClient = new DynamoDBClient({});
-const bedrockClient = new BedrockRuntimeClient({ region: "us-east-1" });
 
 async function getSecrets(): Promise<Secrets> {
   if (cachedSecrets) return cachedSecrets;
@@ -323,47 +320,6 @@ async function mentedbRestGet(
 }
 
 // ---------------------------------------------------------------------------
-// Bedrock (Amazon Nova Lite) helper
-// ---------------------------------------------------------------------------
-
-const BEDROCK_MODEL_ID = "amazon.nova-lite-v1:0";
-const BEDROCK_MODEL_DISPLAY = "Amazon Nova Lite";
-
-async function callBedrock(
-  systemPrompt: string,
-  messages: Array<{ role: string; content: string }>
-): Promise<string> {
-  const payload = {
-    system: [{ text: systemPrompt }],
-    messages: messages.map((m) => ({
-      role: m.role,
-      content: [{ text: m.content }],
-    })),
-    inferenceConfig: {
-      maxTokens: 1024,
-    },
-  };
-
-  const command = new InvokeModelCommand({
-    modelId: BEDROCK_MODEL_ID,
-    contentType: "application/json",
-    accept: "application/json",
-    body: new TextEncoder().encode(JSON.stringify(payload)),
-  });
-
-  const response = await bedrockClient.send(command);
-  const result = JSON.parse(new TextDecoder().decode(response.body)) as {
-    output: { message: { content: Array<{ text?: string }> } };
-  };
-
-  return (
-    (result.output?.message?.content ?? [])
-      .map((b) => b.text ?? "")
-      .join("") || ""
-  );
-}
-
-// ---------------------------------------------------------------------------
 // Route handlers
 // ---------------------------------------------------------------------------
 
@@ -474,7 +430,7 @@ async function handleChat(
   }
 
   // 3. Call Bedrock
-  const responseText = await callBedrock(
+  const { text: responseText } = await callBedrock(
     systemPrompt,
     messages
   );
@@ -859,7 +815,7 @@ async function handleExplore(
               .map((r) => `- ${r.content}`)
               .join("\n")}`
           : "You have no relevant memories yet.";
-      const raw = await callBedrock(
+      const { text: raw } = await callBedrock(
         [
           "You are the voice of a live memory-graph demo. Reply in EXACTLY ONE short sentence,",
           "20 words maximum, conversational and specific.",
@@ -1107,7 +1063,7 @@ async function handlePeopleAsk(
 
   // Whose memory each one is comes from the account's own list, not from the
   // fact that it was returned.
-  const [answer, listed] = await Promise.all([
+  const [{ text: answer }, listed] = await Promise.all([
     callBedrock(system, [{ role: "user", content: message }]),
     received.length
       ? (mentedbRestGet(secrets, `/api/memories?agent_id=${agentId}&limit=100`) as Promise<{
@@ -1260,12 +1216,8 @@ async function runDemoCleanup(secrets: Secrets): Promise<number> {
 // ---------------------------------------------------------------------------
 
 const AGENT_FILE_SOURCE_TAG = "source:agent-file-demo";
-
-const AGENT_FILE_PRESETS: Record<string, { file_tokens: number; agent_key: string }> = {
-  codex: { file_tokens: 5600, agent_key: "af-preset:codex" },
-  kiali: { file_tokens: 17500, agent_key: "af-preset:kiali" },
-  temporal: { file_tokens: 2100, agent_key: "af-preset:temporal" },
-};
+const AGENT_FILE_MIN = 200;
+const AGENT_FILE_MAX = 200_000;
 
 function jsonResult(statusCode: number, body: unknown): LambdaResponse {
   return { statusCode, headers: {}, body: JSON.stringify(body) };
@@ -1278,12 +1230,12 @@ async function handleAgentFileIngest(
 ): Promise<LambdaResponse> {
   const sessionId = typeof req.session_id === "string" ? req.session_id : "";
   const content = typeof req.content === "string" ? req.content : "";
-  if (!sessionId || content.trim().length < 200) {
+  if (!sessionId || content.trim().length < AGENT_FILE_MIN) {
     return jsonResult(400, {
       error: "session_id and an agent file of at least 200 characters are required",
     });
   }
-  if (content.length > 200_000) {
+  if (content.length > AGENT_FILE_MAX) {
     return jsonResult(400, { error: "File too large for the demo, the limit is 200 KB." });
   }
   // Parsing a pasted file runs an LLM over the whole thing, so it gets a
@@ -1320,57 +1272,115 @@ async function handleAgentFileStatus(
   return jsonResult(200, status ?? { status: "unknown" });
 }
 
-async function handleAgentFileAsk(
-  req: { session_id?: unknown; prompt?: unknown; preset?: unknown; file_tokens?: unknown },
-  secrets: Secrets
-): Promise<LambdaResponse> {
-  const sessionId = typeof req.session_id === "string" ? req.session_id : "";
-  const prompt = typeof req.prompt === "string" ? req.prompt.trim() : "";
-  if (!sessionId || prompt.length < 4 || prompt.length > 600) {
-    return jsonResult(400, { error: "session_id and a prompt of 4 to 600 characters are required" });
-  }
-  const presetKey = typeof req.preset === "string" ? req.preset : "";
-  const preset = AGENT_FILE_PRESETS[presetKey];
-  const agentId = preset
-    ? agentIdFor(preset.agent_key)
-    : agentIdFor(`af:${sessionId}`);
+// Every question is answered twice by the same model with the same instructions
+// and task: once with the whole file, once with only the rules memory delivers.
+const AGENT_FILE_ASKS_PER_HOUR = 30;
+// The function has 60 seconds; one slow side must not take the other with it.
+const AGENT_FILE_SIDE_MS = 50_000;
 
+interface AgentFileRule {
+  content: string;
+  type: string;
+  reason: string;
+}
+
+async function agentFileRules(agentId: string, task: string, secrets: Secrets): Promise<AgentFileRule[]> {
   const ctx = (await mentedbToolCall(secrets, "get_injection_context", {
-    query: prompt,
+    query: task,
     agent_id: agentId,
     max_items: 8,
   })) as { memories?: Array<Record<string, unknown>> };
+  // Only the rules that came from the ingested file; the demo account's
+  // unrelated shared memories never show up here. Two stored copies of a rule
+  // are one rule.
+  return dedupeByContent(
+    (ctx.memories ?? [])
+      .filter((m) => Array.isArray(m.tags) && (m.tags as string[]).includes(AGENT_FILE_SOURCE_TAG))
+      .map((m) => ({
+        content: String(m.content ?? ""),
+        type: String(m.memory_type ?? m.type ?? "semantic"),
+        reason: String(m.reason ?? "relevant"),
+      }))
+  );
+}
 
-  // Receipts are only the rules that came from the ingested file; the demo
-  // account's unrelated shared seeds never show up here.
-  const rules = (ctx.memories ?? [])
-    .filter((m) => Array.isArray(m.tags) && (m.tags as string[]).includes(AGENT_FILE_SOURCE_TAG))
-    .map((m) => ({
-      content: String(m.content ?? ""),
-      type: String(m.memory_type ?? m.type ?? "semantic"),
-      reason: String(m.reason ?? "relevant"),
-      score: typeof m.score === "number" ? m.score : undefined,
-    }))
-    .filter((r) => r.content);
+async function agentFileAnswer(repository: string, rules: string, task: string) {
+  const started = Date.now();
+  const reply = await callBedrock(agentFilePrompt(repository, rules), [{ role: "user", content: task }]);
+  return {
+    answer: reply.text,
+    input_tokens: reply.inputTokens,
+    output_tokens: reply.outputTokens,
+    cost_usd:
+      (reply.inputTokens * PRICE_PER_MILLION.input + reply.outputTokens * PRICE_PER_MILLION.output) / 1e6,
+    model_seconds: (Date.now() - started) / 1000,
+  };
+}
 
-  const memTokens = rules.reduce((s, r) => s + Math.max(1, Math.ceil(r.content.length / 4)), 0);
-  const fileTokens = preset
-    ? preset.file_tokens
-    : Math.min(Math.max(Math.round(Number(req.file_tokens) || 0), 0), 128_000);
+/** One side's result, or a plain word that it failed. The log gets the kind of
+ *  the error only: the text of a pasted file must never end up there. */
+async function agentFileSide<T>(name: string, work: Promise<T>): Promise<T | { error: string }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), AGENT_FILE_SIDE_MS);
+      }),
+    ]);
+  } catch (err) {
+    console.error(`agent file answer failed (${name}):`, err instanceof Error ? err.name : "unknown");
+    return { error: "This answer did not come through. Please try again." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-  const system =
-    "You are a coding agent working in this repository. Follow the repository " +
-    "rules below exactly where they apply. Be concise: produce the artifact or " +
-    "answer asked for, nothing else.\n\nRepository rules:\n" +
-    rules.map((r) => `- ${r.content}`).join("\n");
-  const answer = await callBedrock(system, [{ role: "user", content: prompt }]);
+async function handleAgentFileAsk(
+  req: { session_id?: unknown; prompt?: unknown; preset?: unknown; file?: unknown },
+  secrets: Secrets,
+  ip: string
+): Promise<LambdaResponse> {
+  const sessionId = typeof req.session_id === "string" ? req.session_id : "";
+  const task = typeof req.prompt === "string" ? req.prompt.trim() : "";
+  if (!sessionId || task.length < 4 || task.length > 600) {
+    return jsonResult(400, { error: "session_id and a prompt of 4 to 600 characters are required" });
+  }
+  const presetKey = typeof req.preset === "string" ? req.preset : "";
+  const preset = Object.hasOwn(AGENT_FILE_PRESETS, presetKey) ? AGENT_FILE_PRESETS[presetKey] : undefined;
+  // A pasted file is not kept here. The page sends it again with each question.
+  const file = preset ? preset.text : typeof req.file === "string" ? req.file : "";
+  if (file.trim().length < AGENT_FILE_MIN || file.length > AGENT_FILE_MAX) {
+    return jsonResult(400, { error: "Pick one of the files, or paste your own of 200 characters to 200 KB." });
+  }
+  if (!(await checkRateLimit(ip, "af-ask", AGENT_FILE_ASKS_PER_HOUR))) {
+    return jsonResult(429, {
+      error: `You have reached the limit of ${AGENT_FILE_ASKS_PER_HOUR} comparisons an hour. Please try again later.`,
+    });
+  }
+  const agentId = agentIdFor(preset ? preset.agent_key : `af:${sessionId}`);
+  const repository = preset?.repository ?? "";
+
+  let rules: AgentFileRule[] | null = null;
+  const withMemory = async () => {
+    const started = Date.now();
+    const found = await agentFileRules(agentId, task, secrets);
+    const memorySeconds = (Date.now() - started) / 1000;
+    rules = found;
+    const list = found.map((r) => `- ${r.content}`).join("\n") || "(none)";
+    return { ...(await agentFileAnswer(repository, list, task)), memory_seconds: memorySeconds };
+  };
+  const [whole, memory] = await Promise.all([
+    agentFileSide("whole file", agentFileAnswer(repository, file, task)),
+    agentFileSide("memory", withMemory()),
+  ]);
 
   return jsonResult(200, {
-    answer,
-    rules,
-    mem_tokens: memTokens,
-    file_tokens: fileTokens,
     model: BEDROCK_MODEL_DISPLAY,
+    price_per_million: PRICE_PER_MILLION,
+    rules,
+    whole,
+    memory,
   });
 }
 
@@ -1493,7 +1503,7 @@ export const handler = async (
     }
 
     if (method === "POST" && path === "/api/agent-file/ask") {
-      const result = await handleAgentFileAsk(body, secrets);
+      const result = await handleAgentFileAsk(body, secrets, clientIp);
       return { ...result, headers: { ...result.headers, ...corsHeaders(origin) } };
     }
 

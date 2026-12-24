@@ -95,6 +95,8 @@ export class DemoStack extends cdk.Stack {
         format: nodejs.OutputFormat.ESM,
         mainFields: ["module", "main"],
         externalModules: ["@aws-sdk/*"],
+        // The agent files of the comparison are part of the function.
+        loader: { ".md": "text" },
       },
     });
 
