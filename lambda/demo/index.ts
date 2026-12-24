@@ -6,7 +6,7 @@ import {
 import { AGENT_FILE_PRESETS, agentFilePrompt } from "./agentFiles";
 import { BEDROCK_MODEL_DISPLAY, PRICE_PER_MILLION, callBedrock } from "./bedrock";
 import { LONG_AGENT_ID, answerLongQuestion, readLongQuestion } from "./longConversation";
-import { finishedRecord } from "./longRecord";
+import { publicRecord } from "./longRecord";
 import { callTool, mentedbRestGet, uuidFrom, type MentedbAccess } from "./mentedb";
 import { getSecrets } from "./secrets";
 
@@ -1473,7 +1473,7 @@ export const handler = async (
     }
 
     if (method === "GET" && path === "/api/long/record") {
-      return respond(200, { record: await finishedRecord() }, origin);
+      return respond(200, { record: await publicRecord() }, origin);
     }
 
     // Health check

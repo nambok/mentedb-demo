@@ -1,4 +1,5 @@
 import { SESSIONS, type Exchange } from "../../frontend/src/data/longConversation";
+import { QUESTIONS } from "../../frontend/src/data/longQuestions";
 import {
   promptWithHistory,
   promptWithMemories,
@@ -6,14 +7,15 @@ import {
   type Prompt,
 } from "../../frontend/src/lib/longPrompt";
 import { callBedrock } from "./bedrock";
-import { LONG_AGENT_ID, LONG_PROJECT, LONG_USER_ID, recall } from "./longConversation";
+import { LONG_AGENT_ID, LONG_PROJECT, LONG_USER_ID, answerLongQuestion, recall } from "./longConversation";
 import { STORY_VERSION, readLoading, writeLoading, type Loading } from "./longRecord";
 import { callTool, mentedbRestGet, type MentedbAccess } from "./mentedb";
 import { getSecrets } from "./secrets";
 
 // Runs on a schedule. It loads the long conversation into MenteDB message by
 // message, the way an agent would while having it, and notes what MenteDB returned
-// for each message, which the chart of the page is drawn from. Out of time, it goes
+// for each message, which the chart of the page is drawn from. Then it records how
+// both sides answer the suggested questions. Out of time, it goes
 // on at the next run; with everything loaded, it does nothing. When the text of the
 // conversation changes, it forgets the old copy and loads the new one. It touches
 // only the agent of this demo.
@@ -83,7 +85,9 @@ export async function loadLong(to: MentedbAccess, timeLeft: () => number): Promi
   );
   const found = await readLoading();
   const known = found?.version === STORY_VERSION ? found.record.exchanges : [];
-  if (known.length === story.length && known.every((e) => e.stored)) return true;
+  if (known.length === story.length && known.every((e) => e.stored)) {
+    return recordExamples(to, found as Loading, timeLeft);
+  }
 
   let now: Loading;
   const stored = await storedCopy(to);
@@ -149,7 +153,35 @@ export async function loadLong(to: MentedbAccess, timeLeft: () => number): Promi
       `${exchanges.length}/${story.length} ${session.id}: ${entry.memories} memories came back, ${after - before} stored`
     );
   }
-  return true;
+  return recordExamples(to, now, timeLeft);
+}
+
+/** Lets both sides answer the suggested questions, at the end of the long
+ *  conversation and at the start of a new one. One that failed is asked again at
+ *  the next run. */
+async function recordExamples(to: MentedbAccess, now: Loading, timeLeft: () => number): Promise<boolean> {
+  const wanted = [false, true].flatMap((fresh) => QUESTIONS.map((q) => ({ question: q.text, fresh })));
+  const examples = (now.record.examples ?? []).filter((e) => QUESTIONS.some((q) => q.text === e.question));
+  let all = true;
+  for (const { question, fresh } of wanted) {
+    if (examples.some((e) => e.question === question && e.new_conversation === fresh)) continue;
+    if (timeLeft() < SPARE_MS) return false;
+    const answer = await answerLongQuestion(to, {
+      sessionId: `example-${Date.now()}`,
+      question,
+      newConversation: fresh,
+      followsUp: [],
+    });
+    if ("error" in answer.without || "error" in answer.with) {
+      all = false;
+      continue;
+    }
+    examples.push({ question, new_conversation: fresh, at: Date.now(), answer });
+    now.record.examples = examples;
+    await writeLoading(now);
+    console.log(`answered${fresh ? ", new conversation" : ""}: ${question}`);
+  }
+  return all;
 }
 
 export const handler = async (_event: unknown, context: { getRemainingTimeInMillis(): number }) => {
