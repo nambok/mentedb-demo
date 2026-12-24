@@ -171,6 +171,26 @@ export class DemoStack extends cdk.Stack {
       }
     );
 
+    // The build writes one HTML file per page. Runs for pages only, not for the API.
+    const pageRewrite = new cloudfront.Function(this, "DemoPageRewrite", {
+      code: cloudfront.FunctionCode.fromInline(`
+function handler(event) {
+  var request = event.request;
+  var uri = request.uri;
+  if (uri.length > 1 && uri.endsWith('/')) {
+    return {
+      statusCode: 301,
+      statusDescription: 'Moved Permanently',
+      headers: { location: { value: 'https://${demoDomainName}/' + uri.split('/').filter(Boolean).join('/') } }
+    };
+  }
+  if (uri !== '/' && !uri.includes('.')) request.uri = uri + '.html';
+  return request;
+}
+      `),
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+    });
+
     const distribution = new cloudfront.Distribution(this, "DemoDistribution", {
       defaultBehavior: {
         origin: origins.S3BucketOrigin.withOriginAccessControl(demoBucket, {
@@ -180,6 +200,9 @@ export class DemoStack extends cdk.Stack {
           cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         responseHeadersPolicy: securityHeaders,
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        functionAssociations: [
+          { function: pageRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+        ],
       },
       additionalBehaviors: {
         "/api/*": {
@@ -197,20 +220,15 @@ export class DemoStack extends cdk.Stack {
       domainNames: [demoDomainName],
       certificate,
       defaultRootObject: "index.html",
-      errorResponses: [
-        {
-          httpStatus: 404,
-          responseHttpStatus: 200,
-          responsePagePath: "/index.html",
-          ttl: cdk.Duration.seconds(0),
-        },
-        {
-          httpStatus: 403,
-          responseHttpStatus: 200,
-          responsePagePath: "/index.html",
-          ttl: cdk.Duration.seconds(0),
-        },
-      ],
+      // S3 answers 403 for a file that does not exist. 404.html opens the list
+      // of demos. These rules also hold for the API, whose callers only look at
+      // whether the status is a success.
+      errorResponses: [403, 404].map((httpStatus) => ({
+        httpStatus,
+        responseHttpStatus: 404,
+        responsePagePath: "/404.html",
+        ttl: cdk.Duration.seconds(0),
+      })),
     });
 
     // --- Route53 ---
