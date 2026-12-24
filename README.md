@@ -1,31 +1,38 @@
 # mentedb-demo
 
-Interactive demo for [MenteDB](https://mentedb.com) — experience AI memory in action.
+Interactive demos for [MenteDB](https://mentedb.com): AI memory in action.
 
-**Live**: [demo.mentedb.com/chat](https://demo.mentedb.com/chat)
+**Live**: [demo.mentedb.com](https://demo.mentedb.com)
 
-## What is this?
+## The demos
 
-A side-by-side chat comparison: one AI with MenteDB memory, one without. Same model (Amazon Nova Lite via Bedrock), same prompt — the only difference is persistent memory.
+| Page | What it shows |
+| --- | --- |
+| `/chat` | One message, two answers: the same model (Amazon Nova Lite on Bedrock) with MenteDB memory and without |
+| `/graph` | One shared knowledge graph that grows from what visitors type |
+| `/agent-files` | A real AGENTS.md read once, then only the rules that fit a task |
+| `/two-people` | Two people and one agent: each has memories of their own, and one fact is shared |
 
-## Features
+The chat has:
 
-- **6 guided scenarios** showcasing contradiction detection, pain signals, cross-session memory, context assembly, entity resolution, and meeting recap
-- **Free chat mode** with contextual hints
-- **3 pre-built personas** (Developer, Student, Product Manager) with seeded memories
-- **Live memory feed** showing recalls, stores, and contradictions in real-time
-- **Streaming responses** in both panels simultaneously
+- **4 guided scenarios**, one for each persona and one that starts with an empty memory
+- **3 personas** (developer, student, product manager) that come with example memories
+- **Free chat** for your own messages
+- **Memory activity**: what the agent recalled for an answer, what was saved from it a few
+  seconds later, and which older fact a new one replaced
+
+Demo memories are kept for about 3 hours, then removed.
 
 ## Architecture
 
 ```
 demo.mentedb.com
-├── /*       → S3 + CloudFront (Vite React SPA)
-└── /api/*   → Lambda Function URL (streaming chat proxy)
+├── /*       S3 + CloudFront (Vite React SPA)
+└── /api/*   Lambda Function URL (calls the MenteDB API and Bedrock)
 ```
 
 - API keys stored in **AWS Secrets Manager** (never in code)
-- Rate limiting via DynamoDB (30 msgs/hr per IP)
+- Rate limiting via DynamoDB (500 requests per hour and IP)
 - Origin-locked to demo.mentedb.com
 
 ## Development

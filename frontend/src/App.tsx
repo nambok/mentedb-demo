@@ -25,6 +25,7 @@ function RouteTracker() {
 const Chat = lazy(() => import('./pages/Chat'))
 const GraphExplorer = lazy(() => import('./pages/GraphExplorer'))
 const AgentFiles = lazy(() => import('./pages/AgentFiles'))
+const TwoPeople = lazy(() => import('./pages/TwoPeople'))
 
 function PageLoader() {
   return (
@@ -44,6 +45,7 @@ function App() {
           <Route path="/chat" element={<Chat />} />
           <Route path="/graph" element={<GraphExplorer />} />
           <Route path="/agent-files" element={<AgentFiles />} />
+          <Route path="/two-people" element={<TwoPeople />} />
           <Route path="*" element={<Landing />} />
         </Routes>
       </Suspense>

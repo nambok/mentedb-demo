@@ -1,15 +1,13 @@
 import { useState } from 'react';
 import { ChevronDown, Loader2, Check } from 'lucide-react';
 import { personas, type Persona } from '../data/personas';
-import { seedPersona, resetSession } from '../lib/api';
 
 interface PersonaSelectorProps {
-  sessionId: string;
   selected: string;
-  onSelect: (id: string) => void;
+  onSelect: (id: string) => Promise<void>;
 }
 
-export default function PersonaSelector({ sessionId, selected, onSelect }: PersonaSelectorProps) {
+export default function PersonaSelector({ selected, onSelect }: PersonaSelectorProps) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -20,15 +18,11 @@ export default function PersonaSelector({ sessionId, selected, onSelect }: Perso
     setOpen(false);
     setLoading(true);
     try {
-      await resetSession(sessionId);
-      if (persona.id !== 'fresh') {
-        await seedPersona(sessionId, persona.id);
-      }
-      onSelect(persona.id);
-      setToast(`Loaded ${persona.label} memories`);
+      await onSelect(persona.id);
+      setToast(persona.id === 'fresh' ? 'Started without memories' : `Loaded ${persona.label} memories`);
       setTimeout(() => setToast(null), 2500);
     } catch {
-      setToast('Failed to load persona');
+      setToast('The memories could not be loaded');
       setTimeout(() => setToast(null), 2500);
     } finally {
       setLoading(false);
@@ -41,6 +35,9 @@ export default function PersonaSelector({ sessionId, selected, onSelect }: Perso
     <div className="relative">
       <button
         onClick={() => setOpen(!open)}
+        disabled={loading}
+        aria-expanded={open}
+        aria-label={`Persona: ${current.label}`}
         className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-zinc-800 border border-zinc-700 text-sm text-zinc-300 hover:bg-zinc-750 transition-colors cursor-pointer"
       >
         {loading ? <Loader2 size={14} className="animate-spin" /> : <CurrentIcon size={14} className="text-emerald-400" />}
@@ -76,8 +73,8 @@ export default function PersonaSelector({ sessionId, selected, onSelect }: Perso
       )}
 
       {toast && (
-        <div className="absolute top-full mt-2 left-0 z-30 rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap shadow-lg bg-zinc-900 border border-zinc-700 text-zinc-200">
-          <span className="text-emerald-400 mr-1">✓</span> {toast}
+        <div role="status" className="absolute top-full mt-2 left-0 z-30 rounded-lg px-3 py-2 text-xs font-medium whitespace-nowrap shadow-lg bg-zinc-900 border border-zinc-700 text-zinc-200">
+          {toast}
         </div>
       )}
     </div>
