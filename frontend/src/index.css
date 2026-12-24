@@ -10,43 +10,16 @@ body {
   margin: 0;
 }
 
-@keyframes typewriter {
-  from { opacity: 0; }
-  to { opacity: 1; }
-}
-
-.typing-cursor::after {
-  content: '▊';
-  animation: blink 1s step-end infinite;
-  color: #34d399;
-}
-
-@keyframes blink {
-  50% { opacity: 0; }
-}
-
-/* Blueprint dot grid used behind the demo index and the graph explorer. */
-.bg-dotgrid {
-  background-image: radial-gradient(rgba(63, 63, 70, 0.35) 1px, transparent 1px);
-  background-size: 28px 28px;
-}
-
-/* Graph explorer: a memory arriving on the map, and the links of a recall. */
+/* A memory arriving. */
 @keyframes map-in {
-  from { opacity: 0; transform: scale(0.7); }
-  to { opacity: 1; transform: scale(1); }
+  from { opacity: 0; transform: translateY(6px); }
 }
-@keyframes map-flow { to { stroke-dashoffset: -22; } }
-@keyframes map-wait {
-  0%, 100% { opacity: 0.35; }
-  50% { opacity: 0.8; }
-}
-.map-in { animation: map-in 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
-.map-flow { animation: map-flow 0.9s linear infinite; }
-.map-wait { animation: map-wait 1.6s ease-in-out infinite; }
+.map-in { animation: map-in 0.4s ease-out; }
 @media (prefers-reduced-motion: reduce) {
-  .map-in, .map-flow, .map-wait { animation: none; }
+  .map-in { animation: none; }
 }
+
+:focus-visible { outline: 2px solid #34d399; outline-offset: 2px; }
 
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
@@ -109,10 +82,3 @@ body {
 .prose-chat table { border-collapse: collapse; width: 100%; margin: 0.5em 0; }
 .prose-chat th, .prose-chat td { border: 1px solid #3f3f46; padding: 0.35em 0.5em; font-size: 0.85em; }
 .prose-chat th { background: #27272a; color: #f4f4f5; font-weight: 600; }
-
-/* Dimmed variant for "without memory" side */
-.prose-chat-dim { color: #71717a; }
-.prose-chat-dim strong { color: #a1a1aa; }
-.prose-chat-dim code { color: #a1a1aa; background: #1f1f23; }
-.prose-chat-dim pre { border-color: #2a2a30; }
-.prose-chat-dim a { color: #71717a; }

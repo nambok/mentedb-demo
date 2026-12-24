@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import type { Plugin } from 'vite'
+import { NOT_FOUND_TITLE, TITLES } from './src/data/titles.ts'
 
 // What search engines and AI assistants read. They ask for a page and often do
 // not run its JavaScript, so the build writes one HTML file per page, with its
@@ -16,7 +17,6 @@ interface Page {
   file: string
   /** Its name in lists. */
   name: string
-  title: string
   description: string
   heading: string
   text: string[]
@@ -28,7 +28,6 @@ const PAGES: Page[] = [
     path: '/',
     file: 'Landing',
     name: 'All demos',
-    title: 'Live Demos of AI Agent Memory | MenteDB',
     description:
       'Try memory for AI agents in your browser, with no account: chat with and without memory, a live knowledge graph, agent files, and two people with one agent.',
     heading: 'Watch an AI actually remember',
@@ -45,7 +44,6 @@ const PAGES: Page[] = [
     path: '/chat',
     file: 'Chat',
     name: 'Memory Chat',
-    title: 'AI Chat with and without Memory, Side by Side | MenteDB',
     description:
       'Send one message to the same model twice, once with memory and once without. Start a new conversation and see what each still knows. Live, with no account.',
     heading: 'The same chat with and without memory',
@@ -62,12 +60,11 @@ const PAGES: Page[] = [
     path: '/graph',
     file: 'GraphExplorer',
     name: 'Graph Explorer',
-    title: 'Live Knowledge Graph for AI Memory | MenteDB Demo',
     description:
       'Type a sentence and watch it break into facts, join a knowledge graph that all visitors share, and bring related memories back. Live on the real engine.',
     heading: 'Watch text become a knowledge graph',
     text: [
-      'Type anything. The engine takes the facts out of your words, saves them as memories, and links them to what the graph already knows. When a new fact goes against an older one, you see both.',
+      'Type anything. The engine takes the facts out of your words, saves them as memories, and links them to what the graph already knows. When a new fact replaces an older one, you see both. Then ask, and see which memories the answer used.',
       'All visitors share this graph, so do not type anything private. Memories are removed after about 3 hours.',
     ],
     links: [['Memory types and links in the docs', 'https://mentedb.com/docs/memory-graph']],
@@ -76,12 +73,11 @@ const PAGES: Page[] = [
     path: '/agent-files',
     file: 'AgentFiles',
     name: 'Agent Files',
-    title: 'Turn an AGENTS.md or CLAUDE.md into Memory | MenteDB Demo',
     description:
-      'Pick a real public AGENTS.md or paste your own, give the agent a task, and see the few rules that fit it, with the tokens they take next to the whole file.',
+      'Pick a real public AGENTS.md or paste your own, give the agent a task, and compare two answers: one with the whole file, one with only the rules that fit.',
     heading: 'Stop carrying your AGENTS.md on every turn',
     text: [
-      'An instruction file is usually sent whole on every turn. Here it is read into MenteDB once. Then you give the agent a task, and only the rules that fit the task are sent.',
+      'An instruction file is usually sent whole on every turn. Here it is read into MenteDB once. Then you give the agent a task, and the same model does it twice: with the whole file, and with only the rules that fit. You see both answers with their tokens, cost and time.',
       'Pick the public file of OpenAI codex, Kiali or Temporal, or paste a CLAUDE.md, AGENTS.md or .cursorrules of your own, up to 200 KB.',
     ],
     links: [
@@ -93,7 +89,6 @@ const PAGES: Page[] = [
     path: '/two-people',
     file: 'TwoPeople',
     name: 'Two People, One Agent',
-    title: 'One AI Agent, Separate Memory for Each User | MenteDB Demo',
     description:
       "Maya and Tom talk to the same agent. Each gets only their own memories back, never the other's, and both know what is shared. Try it live, with no account.",
     heading: 'Two people, one agent',
@@ -107,7 +102,6 @@ const PAGES: Page[] = [
     path: '/long-conversation',
     file: 'LongConversation',
     name: 'One Long Conversation',
-    title: 'A Long Conversation with and without Memory | MenteDB Demo',
     description:
       'Six weeks with one agent. Ask about it and compare two answers from the same model, one sent the whole conversation and one sent only the memories that fit.',
     heading: 'One long conversation, with and without MenteDB',
@@ -121,9 +115,12 @@ const PAGES: Page[] = [
 
 const NOT_FOUND: Page = {
   ...PAGES[0],
-  title: 'Page Not Found | MenteDB Demos',
+  path: '/404',
   text: ['There is no page at this address. These are the demos:'],
 }
+
+const missing = PAGES.filter((p) => !TITLES[p.path])
+if (missing.length) throw new Error(`Add ${missing.map((p) => p.path).join(', ')} to src/data/titles.ts`)
 
 const url = (path: string) => SITE + (path === '/' ? '' : path)
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;')
@@ -147,7 +144,7 @@ function structuredData(page: Page) {
 }
 
 function head(page: Page, script?: string) {
-  const [title, description] = [esc(page.title), esc(page.description)]
+  const [title, description] = [esc(page === NOT_FOUND ? NOT_FOUND_TITLE : TITLES[page.path]), esc(page.description)]
   if (page === NOT_FOUND) return `<title>${title}</title>\n    <meta name="robots" content="noindex" />`
   const lines = [
     `<title>${title}</title>`,
