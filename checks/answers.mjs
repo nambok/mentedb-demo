@@ -88,6 +88,7 @@ async function graph() {
     const saved = (now.nodes ?? []).filter((n) => !known.has(n.id))
     report({
       question: pair.tell,
+      expected: 'takes it in with one short sentence',
       answer: r.response ?? r.error,
       more: [
         ...saved.map((n) => `saved     ${oneLine(n.content)}`),

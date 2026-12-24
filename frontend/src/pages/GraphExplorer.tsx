@@ -266,11 +266,13 @@ export default function GraphExplorer() {
   // First the question about what was just said, then more to say and to ask.
   const suggestions = useMemo(() => {
     const pairs = [...PAIRS.slice(start), ...PAIRS.slice(0, start)]
-    const open = pairs.filter((p) => said.includes(p.tell) && !said.includes(p.ask)).map((p) => p.ask)
+    // Its question comes up once the fact is in, or it could not be answered.
+    const saving = turn?.open ? turn.text : null
+    const open = pairs.filter((p) => p.tell !== saving && said.includes(p.tell) && !said.includes(p.ask)).map((p) => p.ask)
     const tell = pairs.filter((p) => !said.includes(p.tell)).map((p) => p.tell)
     const ask = QUESTIONS.filter((q) => !said.includes(q))
     return [...open.slice(-1), ...tell.slice(0, 2), ...ask.slice(0, 2)]
-  }, [said, start])
+  }, [said, start, turn])
 
   const pickedNode = nodes.find((n) => n.id === picked)
 

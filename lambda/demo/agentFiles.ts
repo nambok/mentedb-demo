@@ -36,10 +36,13 @@ export function agentFilePrompt(repository: string, rules: string): string {
     repository,
     "Follow the repository rules below exactly where they apply.",
     "Be concise: produce the artifact or answer asked for, nothing else.",
+    "You see the task and these rules, not the code. Do not claim to have found, changed, tested or run anything",
+    "nobody told you about, and do not make up causes, issue numbers or file names. Where a detail is missing, say in a few",
+    "words what belongs there.",
     "",
     "Repository rules:",
     rules,
   ]
-    .filter((line, i) => line || i === 4)
+    .filter((line, i) => line || i === 7)
     .join("\n");
 }
