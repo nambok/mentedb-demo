@@ -95,6 +95,8 @@ export class DemoStack extends cdk.Stack {
         format: nodejs.OutputFormat.ESM,
         mainFields: ["module", "main"],
         externalModules: ["@aws-sdk/*"],
+        // The agent files of the comparison are part of the function.
+        loader: { ".md": "text" },
       },
     });
 
@@ -119,6 +121,47 @@ export class DemoStack extends cdk.Stack {
         ],
       })
     );
+
+    // Loads the long conversation into MenteDB, once, over as many runs as it
+    // takes. Afterwards a run reads one row and stops. A run ends before the
+    // next one starts.
+    const loadLongFn = new nodejs.NodejsFunction(this, "LoadLongFunction", {
+      functionName: `${prefix}-demo-load-long`,
+      runtime: lambda.Runtime.NODEJS_22_X,
+      architecture: lambda.Architecture.X86_64,
+      entry: path.join(repoRoot, "lambda/demo/loadLong.ts"),
+      projectRoot: repoRoot,
+      depsLockFilePath: path.join(repoRoot, "lambda/demo/package-lock.json"),
+      handler: "handler",
+      memorySize: 256,
+      timeout: cdk.Duration.minutes(14),
+      retryAttempts: 0,
+      environment: {
+        SECRET_ARN: apiSecrets.secretArn,
+        RATE_LIMIT_TABLE: rateLimitTable.tableName,
+      },
+      bundling: {
+        minify: true,
+        sourceMap: true,
+        target: "node22",
+        format: nodejs.OutputFormat.ESM,
+        mainFields: ["module", "main"],
+        externalModules: ["@aws-sdk/*"],
+      },
+    });
+    apiSecrets.grantRead(loadLongFn);
+    rateLimitTable.grantReadWriteData(loadLongFn);
+    loadLongFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ["bedrock:InvokeModel"],
+        resources: [`arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0`],
+      })
+    );
+    new events.Rule(this, "LoadLongSchedule", {
+      ruleName: `${prefix}-demo-load-long`,
+      schedule: events.Schedule.rate(cdk.Duration.minutes(15)),
+      targets: [new targets.LambdaFunction(loadLongFn, { retryAttempts: 0 })],
+    });
 
     const fnUrl = demoFn.addFunctionUrl({
       authType: lambda.FunctionUrlAuthType.NONE,
@@ -169,6 +212,26 @@ export class DemoStack extends cdk.Stack {
       }
     );
 
+    // The build writes one HTML file per page. Runs for pages only, not for the API.
+    const pageRewrite = new cloudfront.Function(this, "DemoPageRewrite", {
+      code: cloudfront.FunctionCode.fromInline(`
+function handler(event) {
+  var request = event.request;
+  var uri = request.uri;
+  if (uri.length > 1 && uri.endsWith('/')) {
+    return {
+      statusCode: 301,
+      statusDescription: 'Moved Permanently',
+      headers: { location: { value: 'https://${demoDomainName}/' + uri.split('/').filter(Boolean).join('/') } }
+    };
+  }
+  if (uri !== '/' && !uri.includes('.')) request.uri = uri + '.html';
+  return request;
+}
+      `),
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+    });
+
     const distribution = new cloudfront.Distribution(this, "DemoDistribution", {
       defaultBehavior: {
         origin: origins.S3BucketOrigin.withOriginAccessControl(demoBucket, {
@@ -178,6 +241,9 @@ export class DemoStack extends cdk.Stack {
           cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         responseHeadersPolicy: securityHeaders,
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
+        functionAssociations: [
+          { function: pageRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+        ],
       },
       additionalBehaviors: {
         "/api/*": {
@@ -195,20 +261,15 @@ export class DemoStack extends cdk.Stack {
       domainNames: [demoDomainName],
       certificate,
       defaultRootObject: "index.html",
-      errorResponses: [
-        {
-          httpStatus: 404,
-          responseHttpStatus: 200,
-          responsePagePath: "/index.html",
-          ttl: cdk.Duration.seconds(0),
-        },
-        {
-          httpStatus: 403,
-          responseHttpStatus: 200,
-          responsePagePath: "/index.html",
-          ttl: cdk.Duration.seconds(0),
-        },
-      ],
+      // S3 answers 403 for a file that does not exist. 404.html opens the list
+      // of demos. These rules also hold for the API, whose callers only look at
+      // whether the status is a success.
+      errorResponses: [403, 404].map((httpStatus) => ({
+        httpStatus,
+        responseHttpStatus: 404,
+        responsePagePath: "/404.html",
+        ttl: cdk.Duration.seconds(0),
+      })),
     });
 
     // --- Route53 ---

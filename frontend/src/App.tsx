@@ -20,12 +20,13 @@ function RouteTracker() {
   return null
 }
 
-// Lazy routes: the landing stays featherweight; the force-graph bundle only
-// loads when someone opens the explorer.
+// Lazy routes: the landing stays featherweight; a demo only loads when someone
+// opens it.
 const Chat = lazy(() => import('./pages/Chat'))
 const GraphExplorer = lazy(() => import('./pages/GraphExplorer'))
 const AgentFiles = lazy(() => import('./pages/AgentFiles'))
 const TwoPeople = lazy(() => import('./pages/TwoPeople'))
+const LongConversation = lazy(() => import('./pages/LongConversation'))
 
 function PageLoader() {
   return (
@@ -46,6 +47,7 @@ function App() {
           <Route path="/graph" element={<GraphExplorer />} />
           <Route path="/agent-files" element={<AgentFiles />} />
           <Route path="/two-people" element={<TwoPeople />} />
+          <Route path="/long-conversation" element={<LongConversation />} />
           <Route path="*" element={<Landing />} />
         </Routes>
       </Suspense>

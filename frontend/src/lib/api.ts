@@ -1,3 +1,4 @@
+import type { ConversationRecord } from './longPrompt';
 const BASE = '';
 
 export interface ChatRequest {
@@ -135,6 +136,12 @@ export interface GraphNodeT {
   memory_type: string;
   tags: string[];
   health?: number;
+  /** Microseconds since 1970, 0 when the engine did not say. */
+  created_at: number;
+  /** One of the demo's own starting facts. */
+  example: boolean;
+  /** Saved from this conversation; null when the engine did not say. */
+  yours: boolean | null;
 }
 
 export interface GraphEdgeT {
@@ -149,6 +156,8 @@ export interface ExploreResponse {
   response?: string | null;
   nodes: GraphNodeT[];
   edges: GraphEdgeT[];
+  /** False when the engine's list could not be read this time. */
+  listed: boolean;
 }
 
 /** Run arbitrary text through the real engine: extract, store, relate, recall.
@@ -177,15 +186,26 @@ export interface AgentFileRule {
   content: string;
   type: string;
   reason: string;
-  score?: number;
 }
 
-export interface AgentFileAskResponse {
+export interface AgentFileSide {
   answer: string;
-  rules: AgentFileRule[];
-  mem_tokens: number;
-  file_tokens: number;
+  /** Tokens as the model counted them. */
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  model_seconds: number;
+}
+
+/** The same task answered twice, with the whole file and with only the rules
+ *  memory delivered. Either side can fail without the other. */
+export interface AgentFileAskResponse {
   model: string;
+  price_per_million: { input: number; output: number };
+  /** Null when the rules could not be looked up. */
+  rules: AgentFileRule[] | null;
+  whole: AgentFileSide | { error: string };
+  memory: (AgentFileSide & { memory_seconds: number }) | { error: string };
 }
 
 export interface IngestStatus {
@@ -227,7 +247,8 @@ export async function askAgentFile(req: {
   session_id: string;
   prompt: string;
   preset?: string;
-  file_tokens?: number;
+  /** The pasted file. The server keeps no copy of it. */
+  file?: string;
 }): Promise<AgentFileAskResponse> {
   const res = await fetch(`${BASE}/api/agent-file/ask`, {
     method: 'POST',
@@ -238,5 +259,55 @@ export async function askAgentFile(req: {
     const err = await res.json().catch(() => ({ error: 'Ask failed' }));
     throw new Error(err.error || `HTTP ${res.status}`);
   }
+  return res.json();
+}
+
+// --- One long conversation ---
+
+export interface LongSide {
+  answer: string;
+  /** Tokens as the model counted them. */
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  model_seconds: number;
+}
+
+export interface LongMemorySide extends LongSide {
+  memory_seconds: number;
+  memories: Array<{ content: string; type: string; reason: string }>;
+}
+
+export interface LongAnswer {
+  model: string;
+  price_per_million: { input: number; output: number };
+  without: LongSide | { error: string };
+  with: LongMemorySide | { error: string };
+}
+
+/** What was recorded while the conversation was loaded, or null if that is still
+ *  to come. */
+export async function longRecord(signal: AbortSignal): Promise<ConversationRecord | null> {
+  const res = await fetch(`${BASE}/api/long/record`, { signal });
+  if (!res.ok) throw await readError(res, 'The recorded numbers did not come through.');
+  return ((await res.json()) as { record: ConversationRecord | null }).record;
+}
+
+export async function askLong(
+  req: {
+    session_id: string;
+    question: string;
+    new_conversation: boolean;
+    follows_up: Array<{ question: string; without: string; with: string }>;
+  },
+  signal: AbortSignal
+): Promise<LongAnswer> {
+  const res = await fetch(`${BASE}/api/long/ask`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) throw await readError(res, 'Something went wrong. Please try again.');
   return res.json();
 }

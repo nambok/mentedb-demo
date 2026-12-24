@@ -12,6 +12,7 @@ Interactive demos for [MenteDB](https://mentedb.com): AI memory in action.
 | `/graph` | One shared knowledge graph that grows from what visitors type |
 | `/agent-files` | A real AGENTS.md read once, then only the rules that fit a task |
 | `/two-people` | Two people and one agent: each has memories of their own, and one fact is shared |
+| `/long-conversation` | One conversation of six weeks, answered with MenteDB and without, with tokens, cost and time |
 
 The chat has:
 
@@ -32,7 +33,7 @@ demo.mentedb.com
 ```
 
 - API keys stored in **AWS Secrets Manager** (never in code)
-- Rate limiting via DynamoDB (500 requests per hour and IP)
+- Rate limiting via DynamoDB (500 requests per hour and IP, 20 for questions about the long conversation)
 - Origin-locked to demo.mentedb.com
 
 ## Development
@@ -44,6 +45,10 @@ cd frontend && npm install && npm run dev
 # Lambda (requires AWS credentials)
 cd lambda/demo && npm install && npm run dev
 ```
+
+The conversation of `/long-conversation` is in `frontend/src/data/longConversation.ts`. A scheduled
+function (`lambda/demo/loadLong.ts`) loads it into MenteDB and counts the tokens the chart shows. After a
+change to the text it forgets the old copy and loads the new one by itself, which takes about an hour.
 
 ## Security
 

@@ -1,11 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowLeft } from 'lucide-react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import {
   agentFileStatus,
   askAgentFile,
   ingestAgentFile,
   type AgentFileAskResponse,
+  type AgentFileSide,
   type IngestStatus,
 } from '../lib/api'
 
@@ -64,45 +67,112 @@ const REASONS: Record<string, string> = {
 // Large files take a minute or two; past this nothing more is coming.
 const INGEST_TIMEOUT_MS = 5 * 60 * 1000
 
+/** Where the server stops an answer. */
+const ANSWER_LIMIT = 1024
+
 const NUM = new Intl.NumberFormat('en-US')
 
-function Meter({
-  label,
-  tokens,
-  max,
-  tone,
+const seconds = (s: number) => `${s.toFixed(1)} s`
+
+/** One of the two answers with what it took, or that it failed. */
+function Side({
+  title,
+  about,
+  side,
+  most,
+  accent,
 }: {
-  label: string
-  tokens: number
-  max: number
-  tone: 'file' | 'memory'
+  title: string
+  about: string
+  side: AgentFileAskResponse['whole'] | AgentFileAskResponse['memory']
+  /** The larger of the two input counts, so both bars share a scale. */
+  most: number
+  accent: boolean
 }) {
-  const width = Math.max(2, Math.round((tokens / Math.max(max, 1)) * 100))
+  const tone = accent ? 'text-emerald-300' : 'text-zinc-100'
   return (
-    <div>
-      <div className="mb-1 flex items-baseline justify-between gap-3">
-        <span className="text-sm text-zinc-400">{label}</span>
-        <span
-          className={`text-sm font-semibold ${tone === 'memory' ? 'text-emerald-400' : 'text-zinc-300'}`}
-        >
-          {NUM.format(tokens)} tokens
-        </span>
-      </div>
-      <div className="h-3 w-full overflow-hidden rounded-full bg-zinc-800/80">
-        <div
-          className={`h-full rounded-full ${tone === 'memory' ? 'bg-emerald-500' : 'bg-zinc-500'}`}
-          style={{ width: `${Math.min(width, 100)}%` }}
-        />
-      </div>
-    </div>
+    <article
+      aria-label={title}
+      className={`flex min-w-0 flex-col rounded-2xl border p-5 ${
+        accent ? 'border-emerald-500/40 bg-emerald-500/[0.04]' : 'border-zinc-800 bg-zinc-900/40'
+      }`}
+    >
+      <h3 className="text-base font-semibold text-zinc-50">{title}</h3>
+      <p className="mt-0.5 text-sm text-zinc-400">{about}</p>
+      {'error' in side ? (
+        <p role="alert" className="mt-4 rounded-lg border border-red-400/30 bg-red-400/[0.06] px-3 py-2.5 text-sm text-red-200">
+          {side.error}
+        </p>
+      ) : (
+        <>
+          <dl className="mt-4 grid grid-cols-[1.4fr_1fr_1fr] gap-x-4">
+            <div>
+              <dt className="text-[13px] text-zinc-400">Input tokens</dt>
+              <dd className={`mt-0.5 text-2xl font-semibold tabular-nums tracking-tight ${tone}`}>
+                {NUM.format(side.input_tokens)}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[13px] text-zinc-400">Cost</dt>
+              <dd className="mt-0.5 text-base font-medium leading-8 tabular-nums text-zinc-100">
+                ${side.cost_usd.toFixed(6)}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[13px] text-zinc-400">Time</dt>
+              <dd className="mt-0.5 text-base font-medium leading-8 tabular-nums text-zinc-100">
+                {seconds(side.model_seconds + ('memory_seconds' in side ? side.memory_seconds : 0))}
+              </dd>
+            </div>
+          </dl>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-800" aria-hidden>
+            <div
+              className={`h-full rounded-full ${accent ? 'bg-emerald-400' : 'bg-zinc-400'}`}
+              style={{ width: `${Math.max(1, (side.input_tokens / Math.max(most, 1)) * 100)}%` }}
+            />
+          </div>
+          <p className="mt-2 text-[13px] text-zinc-400">
+            {NUM.format(side.output_tokens)} output tokens
+            {'memory_seconds' in side && `, ${seconds(side.memory_seconds)} of the time was finding the rules`}
+          </p>
+          <h4 className="mt-5 border-t border-zinc-800 pt-4 text-[13px] text-zinc-400">Its answer</h4>
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label={`${title}: the answer`}
+            className="prose-chat mt-2 min-w-0 text-zinc-200 [overflow-wrap:anywhere] md:max-h-[34rem] md:overflow-y-auto"
+          >
+            {side.answer ? (
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{side.answer}</ReactMarkdown>
+            ) : (
+              <p className="text-zinc-400">The model sent an empty answer.</p>
+            )}
+          </div>
+          {side.output_tokens >= ANSWER_LIMIT && (
+            <p className="mt-3 text-[13px] text-amber-200">
+              Cut off: the demo stops an answer at {NUM.format(ANSWER_LIMIT)} tokens.
+            </p>
+          )}
+        </>
+      )}
+    </article>
   )
+}
+
+/** The difference in plain numbers, whichever way it went. */
+function difference(whole: AgentFileSide, memory: AgentFileSide): string {
+  const times = whole.input_tokens / Math.max(memory.input_tokens, 1)
+  if (times >= 1.05) return `Memory sent ${times.toFixed(1)} times fewer input tokens than the whole file.`
+  if (times <= 0.95) return 'This file is so short that sending all of it took fewer input tokens than the rules from memory.'
+  return 'Both sent about the same number of input tokens. Memory pays off with bigger files.'
 }
 
 export default function AgentFiles() {
   const [sessionId] = useState(() => crypto.randomUUID())
   const [preset, setPreset] = useState<Preset | null>(PRESETS[0])
   const [pasted, setPasted] = useState('')
-  const [pastedTokens, setPastedTokens] = useState(0)
+  // What was ingested, which the box above it may no longer say.
+  const [ingested, setIngested] = useState('')
   const [pastedReady, setPastedReady] = useState(false)
   const [ingesting, setIngesting] = useState(false)
   const [ingestReport, setIngestReport] = useState<IngestStatus['report']>(null)
@@ -111,6 +181,7 @@ export default function AgentFiles() {
   const [asking, setAsking] = useState(false)
   const [askError, setAskError] = useState('')
   const [result, setResult] = useState<AgentFileAskResponse | null>(null)
+  const [asked, setAsked] = useState('')
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
   useEffect(() => {
@@ -137,8 +208,8 @@ export default function AgentFiles() {
     setPastedReady(false)
     setIngesting(true)
     try {
-      const { job_id, file_tokens } = await ingestAgentFile(sessionId, pasted)
-      setPastedTokens(file_tokens)
+      const { job_id } = await ingestAgentFile(sessionId, pasted)
+      setIngested(pasted)
       const started = Date.now()
       const stop = () => {
         if (pollRef.current) clearInterval(pollRef.current)
@@ -169,12 +240,13 @@ export default function AgentFiles() {
     setAsking(true)
     setAskError('')
     setResult(null)
+    setAsked(prompt.trim())
     try {
       const res = await askAgentFile({
         session_id: sessionId,
         prompt,
         preset: preset?.key,
-        file_tokens: preset ? undefined : pastedTokens,
+        file: preset ? undefined : ingested,
       })
       setResult(res)
     } catch (err) {
@@ -184,14 +256,13 @@ export default function AgentFiles() {
     }
   }
 
-  const savings =
-    result && result.mem_tokens > 0 && result.file_tokens > 0
-      ? result.file_tokens / result.mem_tokens
-      : 0
+  const whole = result && !('error' in result.whole) ? result.whole : null
+  const memory = result && !('error' in result.memory) ? result.memory : null
+  const most = Math.max(whole?.input_tokens ?? 0, memory?.input_tokens ?? 0)
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      <header className="mx-auto flex max-w-3xl items-center justify-between px-4 py-6">
+      <header className="mx-auto flex max-w-6xl items-center justify-between px-4 py-6">
         <Link
           to="/"
           className="inline-flex items-center gap-1.5 text-sm text-zinc-500 transition-colors hover:text-zinc-300"
@@ -205,24 +276,25 @@ export default function AgentFiles() {
           MenteDB
         </a>
       </header>
-      <main className="mx-auto max-w-3xl px-4 pb-24 pt-2">
+      <main className="mx-auto max-w-6xl px-4 pb-24 pt-2">
         <p className="text-xs font-semibold uppercase tracking-widest text-emerald-400">
           Agent files as memory
         </p>
         <h1 className="mt-2 text-3xl font-bold tracking-tight">
           Stop carrying your AGENTS.md on every turn
         </h1>
-        <p className="mt-3 text-zinc-400">
-          Pick a real public agent file, or paste your own. It is ingested into
-          MenteDB once. Then give the agent a task and watch the handful of rules
-          that govern it arrive, instead of the whole file.{' '}
+        <p className="mt-3 max-w-3xl text-zinc-400">
+          Pick a real public agent file, or paste your own, and give the agent a
+          task. The same model answers it twice: once with the whole file in its
+          prompt, once with only the rules that MenteDB delivers for this task.
+          Read both answers and see what each one took.{' '}
           <a
             href="https://mentedb.com/blog/infinite-context-window-for-ai-with-memory"
             className="text-emerald-400 hover:underline"
             target="_blank"
             rel="noopener noreferrer"
           >
-            Read the measurements
+            How this was built and tested
           </a>
           .
         </p>
@@ -246,8 +318,8 @@ export default function AgentFiles() {
               >
                 <div className="font-semibold">{p.name}</div>
                 <div className="mt-1 text-xs text-zinc-400">{p.size}</div>
-                <div className="mt-2 text-xs text-zinc-500">
-                  ~{NUM.format(p.fileTokens)} tokens per turn if carried
+                <div className="mt-2 text-xs text-zinc-400">
+                  About {NUM.format(p.fileTokens)} tokens on every turn
                 </div>
               </button>
             ))}
@@ -261,7 +333,8 @@ export default function AgentFiles() {
                 setPasted(e.target.value)
                 setPastedReady(false)
               }}
-              placeholder="Or paste your own CLAUDE.md / AGENTS.md / .cursorrules here (up to 200 KB)"
+              placeholder="Or paste your own CLAUDE.md or AGENTS.md here, up to 200 KB"
+              maxLength={200000}
               rows={4}
               className="w-full resize-y rounded-xl border border-zinc-800 bg-zinc-950/80 p-3 text-sm text-zinc-200 placeholder-zinc-600 focus:border-emerald-500/50 focus:outline-none"
             />
@@ -326,7 +399,7 @@ export default function AgentFiles() {
               disabled={asking || !sourceReady || prompt.trim().length < 4}
               className="shrink-0 rounded-xl bg-emerald-500 px-5 py-2 text-sm font-medium text-zinc-950 transition-colors hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {asking ? 'Working' : 'Ask'}
+              {asking ? 'Asking' : 'Compare'}
             </button>
           </div>
           {!sourceReady && (
@@ -338,81 +411,102 @@ export default function AgentFiles() {
         </section>
 
         {/* Results */}
-        {result && (
-          <section className="mt-6 rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-zinc-500">
-              What this turn cost
+        <p role="status" className="sr-only">
+          {asking ? 'Both sides are answering' : result ? 'Both sides are done' : ''}
+        </p>
+        {(asking || result) && (
+          <section aria-labelledby="compare" className="mt-10">
+            <h2 id="compare" className="text-lg font-semibold">
+              Same model, same task
             </h2>
-            <div className="mt-4 space-y-4">
-              <Meter
-                label="Carrying the whole file in context"
-                tokens={result.file_tokens}
-                max={result.file_tokens}
-                tone="file"
-              />
-              <Meter
-                label="Rules delivered from memory"
-                tokens={result.mem_tokens}
-                max={result.file_tokens}
-                tone="memory"
-              />
-            </div>
-            {savings > 0 && savings < 1.05 && (
-              <p className="mt-3 text-sm text-zinc-400">
-                This file is so short that carrying it whole costs no more. Memory pays off
-                with bigger files.
-              </p>
-            )}
-            {savings >= 1.05 && (
-              <p className="mt-3 text-sm text-emerald-400">
-                {savings.toFixed(1)}x fewer instruction tokens on this turn than carrying the whole file.
-              </p>
-            )}
-
-            <h3 className="mt-6 text-sm font-semibold uppercase tracking-wider text-zinc-500">
-              The rules that arrived (receipts)
-            </h3>
-            {result.rules.length === 0 ? (
-              <p className="mt-2 text-sm text-zinc-500">
-                No rule of the file fitted this task, so none was sent to the agent.
-              </p>
-            ) : (
-              <ul className="mt-3 space-y-2">
-                {result.rules.map((r, i) => (
-                  <li
-                    key={i}
-                    className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-sm text-zinc-300"
-                  >
-                    <span className="mr-2 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] uppercase tracking-wider text-emerald-400">
-                      {REASONS[r.reason] ?? r.reason}
-                    </span>
-                    {r.content}
-                  </li>
+            <p className="mt-1 max-w-3xl text-sm text-zinc-300">{asked}</p>
+            {whole && memory && <p className="mt-3 text-sm font-medium text-emerald-300">{difference(whole, memory)}</p>}
+            {asking && (
+              <div className="mt-4 grid gap-4 md:grid-cols-2">
+                {['With the whole file', 'With rules from memory'].map((title) => (
+                  <div key={title} className="rounded-2xl border border-zinc-800 bg-zinc-900/40 p-5">
+                    <p className="text-base font-semibold text-zinc-50">{title}</p>
+                    <p className="mt-1 text-sm text-zinc-400 motion-safe:animate-pulse">Answering</p>
+                    <div className="mt-5 h-7 w-28 rounded bg-zinc-800" />
+                    <div className="mt-6 h-2.5 w-full rounded bg-zinc-800/80" />
+                    <div className="mt-3 h-2.5 w-4/5 rounded bg-zinc-800/80" />
+                    <div className="mt-3 h-2.5 w-3/5 rounded bg-zinc-800/80" />
+                  </div>
                 ))}
-              </ul>
+              </div>
             )}
+            {result && (
+              <>
+                <div className="mt-4 grid gap-4 md:grid-cols-2">
+                  <Side
+                    title="With the whole file"
+                    about="All of the file is in the prompt."
+                    side={result.whole}
+                    most={most}
+                    accent={false}
+                  />
+                  <Side
+                    title="With rules from memory"
+                    about={
+                      result.rules
+                        ? `${result.rules.length} ${result.rules.length === 1 ? 'rule' : 'rules'} of the file in the prompt.`
+                        : 'Only the rules that fit are in the prompt.'
+                    }
+                    side={result.memory}
+                    most={most}
+                    accent
+                  />
+                </div>
 
-            <h3 className="mt-6 text-sm font-semibold uppercase tracking-wider text-zinc-500">
-              The agent&apos;s answer ({result.model})
-            </h3>
-            <pre className="mt-3 max-h-96 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-800 bg-zinc-950/60 p-3 text-sm text-zinc-300">
-              {result.answer}
-            </pre>
+                {result.rules && (
+                  <div className="mt-8">
+                    <h3 className="text-base font-semibold">The rules memory delivered</h3>
+                    {result.rules.length === 0 ? (
+                      <p className="mt-1 text-sm text-zinc-400">
+                        No rule of the file fitted this task, so this side answered without any.
+                      </p>
+                    ) : (
+                      <>
+                        <p className="mt-1 text-sm text-zinc-400">
+                          The whole file holds these and all the others. Read both answers against them.
+                        </p>
+                        <ul className="mt-3 grid gap-x-8 md:grid-cols-2">
+                          {result.rules.map((r) => (
+                            <li key={r.content} className="border-t border-zinc-800 py-3 text-sm leading-relaxed text-zinc-200">
+                              {r.content}
+                              <span className="mt-0.5 block text-[13px] text-emerald-300">
+                                {REASONS[r.reason] ?? r.reason.replace(/_/g, ' ')}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                <p className="mt-6 max-w-3xl text-[13px] leading-relaxed text-zinc-400">
+                  Tokens are those Amazon Bedrock reports for each answer. The cost is these tokens at the public price
+                  of {result.model}, ${result.price_per_million.input} per million input tokens and $
+                  {result.price_per_million.output} per million output tokens. Prompt caching, which lowers the price of
+                  repeated text, is not used. Storing the file and finding the rules is not in the cost.
+                </p>
+              </>
+            )}
           </section>
         )}
 
-        <p className="mt-8 text-xs text-zinc-600">
-          Measured on the full benchmark: 100 percent of tested rules followed at 2 to 8 times
-          fewer tokens than carrying the file.{' '}
+        <p className="mt-10 text-[13px] text-zinc-400">
+          A larger test, where plain checks instead of a reader decide whether a rule was followed, is public.{' '}
           <a
             href="https://github.com/nambok/mentedb/tree/main/benchmarks/agent_file"
-            className="text-zinc-400 hover:text-emerald-400"
+            className="text-zinc-200 underline decoration-zinc-600 underline-offset-2 hover:text-emerald-300"
             target="_blank"
             rel="noopener noreferrer"
           >
-            Rerun it yourself
+            Run it yourself
           </a>
-          .
+          . The three files stay under the licences of their authors.
         </p>
       </main>
     </div>

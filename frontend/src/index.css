@@ -31,6 +31,23 @@ body {
   background-size: 28px 28px;
 }
 
+/* Graph explorer: a memory arriving on the map, and the links of a recall. */
+@keyframes map-in {
+  from { opacity: 0; transform: scale(0.7); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes map-flow { to { stroke-dashoffset: -22; } }
+@keyframes map-wait {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 0.8; }
+}
+.map-in { animation: map-in 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
+.map-flow { animation: map-flow 0.9s linear infinite; }
+.map-wait { animation: map-wait 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .map-in, .map-flow, .map-wait { animation: none; }
+}
+
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #3f3f46; border-radius: 3px; }
@@ -47,6 +64,8 @@ body {
 .prose-chat strong { color: #f4f4f5; font-weight: 600; }
 .prose-chat em { color: #d4d4d8; }
 .prose-chat ul, .prose-chat ol { margin: 0.5em 0; padding-left: 1.25em; }
+.prose-chat ul { list-style: disc; }
+.prose-chat ol { list-style: decimal; }
 .prose-chat li { margin: 0.15em 0; }
 .prose-chat li::marker { color: #71717a; }
 .prose-chat code {
