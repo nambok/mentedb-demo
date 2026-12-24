@@ -4,6 +4,7 @@ import {
 } from "@aws-sdk/client-dynamodb";
 import { AGENT_FILE_PRESETS, agentFilePrompt } from "./agentFiles";
 import { BEDROCK_MODEL_DISPLAY, PRICE_PER_MILLION, callBedrock } from "./bedrock";
+import { CHAT_STYLE, memoryLines, memoryPrompt } from "./chatPrompt";
 import { exploreAnswer, type Teller } from "./exploreAnswer";
 import { judgeAnswers } from "./judge";
 import { LONG_AGENT_ID, answerLongQuestion, readLongQuestion } from "./longConversation";
@@ -272,26 +273,15 @@ function isPastMessage(m: { memory_type?: string }): boolean {
   return typeName(m.memory_type) === "episodic";
 }
 
-// The same words for both sides of the chat, so only the memories differ.
-const CHAT_STYLE = [
-  "You are a helpful assistant in a chat.",
-  "Answer the message itself, in at most 110 words. Say the most useful thing first.",
-  "When the user only tells you something, confirm it in one or two sentences and add at most one remark that matters for them.",
-  "No general tips nobody asked for, no closing phrases, no headings, and no code unless the user asks for code.",
-  "Do not invent facts about the user. Do not say that something was done which nobody told you.",
-  "When you do not know something about the user, say so in plain words, and never write a placeholder for it.",
-];
+const USER_SAID = "User: ";
 
-/** What was recalled, for a prompt: one line each, with the time it was learned. */
-function memoryLines(memories: MemoryContext[]): string {
-  if (!memories.length) return "(none)";
-  return memories
-    .map((m) => {
-      const at = Number(m.created_at) / 1000;
-      const learned = at > 0 ? `[${new Date(at).toISOString().slice(0, 19).replace("T", " ")}] ` : "";
-      return `- ${learned}${m.content}`;
-    })
-    .join("\n");
+/** What the user wrote in earlier conversations. This one is in the request already.
+ *  The engine shortens long messages, so the beginning has to do. */
+function earlierWords(recalled: MemoryContext[], messages: ChatRequest["messages"]): MemoryContext[] {
+  return recalled
+    .filter((m) => isPastMessage(m) && m.content.startsWith(USER_SAID))
+    .map((m) => ({ ...m, content: m.content.slice(USER_SAID.length) }))
+    .filter((m) => !messages.some((said) => said.content.startsWith(m.content.replace(/(…|\.\.\.)$/, ""))));
 }
 
 async function handleChat(
@@ -309,7 +299,7 @@ async function handleChat(
   const turnId = messages.filter((m) => m.role === "user").length;
 
   let memoriesUsed: MemoryContext[] = [];
-  let systemPrompt: string;
+  let sent = messages;
 
   if (mode === "with_memory") {
     // Recall and store in one call. Without the memory service the chat goes on,
@@ -336,29 +326,17 @@ async function handleChat(
       return respond(502, { error: "The memory service did not answer. Please try again." });
     }
 
-    memoriesUsed = dedupeByContent(Array.isArray(turnResult.context) ? turnResult.context : []).filter(
-      (m) => !isPastMessage(m)
-    );
+    const recalled = dedupeByContent(Array.isArray(turnResult.context) ? turnResult.context : []);
+    const facts = recalled.filter((m) => !isPastMessage(m));
+    const ownWords = earlierWords(recalled, messages);
+    memoriesUsed = [...facts, ...ownWords];
     // The platform answers first and stores behind the answer, so what this turn
     // saves or replaces is not in here; the page reads it from /api/memories.
-    systemPrompt = [
-      ...CHAT_STYLE,
-      "You remember this user from earlier conversations. What you remember is below, with the time it was learned.",
-      "Use what bears on the message, and name it, so the answer fits this user and not anybody.",
-      "When the user asks what to use or do, start from what they already have and what went wrong for them before.",
-      "What the user says in this conversation is newer than every memory below. Where the two differ, go by the conversation alone and leave the memory out.",
-      "If two memories disagree, the one learned later holds.",
-      "Never say that you remember something that is neither below nor in this conversation.",
-      '"The user" in a memory is the person you are talking to.',
-      "",
-      "Memories:",
-      memoryLines(memoriesUsed),
-    ].join("\n");
-  } else {
-    systemPrompt = CHAT_STYLE.join("\n");
+    const [first, ...rest] = messages;
+    sent = [{ ...first, content: memoryPrompt(facts, ownWords) + first.content }, ...rest];
   }
 
-  const reply = await callBedrock(systemPrompt, messages);
+  const reply = await callBedrock(CHAT_STYLE, sent);
 
   return respond(200, {
     response: reply.text,
