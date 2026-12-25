@@ -15,6 +15,10 @@ export interface Turn {
   /** Still waiting for what the engine saves behind its answer. */
   open: boolean
   answered: boolean
+  /** The message only asked, so nothing new is expected from it. */
+  question: boolean
+  /** Its box and lines are drawn. */
+  onMap: boolean
 }
 
 interface GraphPanelProps {
@@ -220,20 +224,22 @@ function ThisTurn({ turn, nodes, onPick }: { turn: Turn; nodes: GraphNodeT[]; on
               {list(rest)}
             </div>
           )}
-          <div>
-            <Heading count={saved.length}>Saved</Heading>
-            {saved.length === 0 ? (
-              <p className={`mt-1 text-[13px] text-zinc-400 ${turn.open ? 'map-wait' : ''}`}>
-                {turn.open ? 'Reading your message for facts' : 'No new fact came out of this message.'}
-              </p>
-            ) : (
-              <div className="-mx-2 mt-1">
-                {saved.map((n) => (
-                  <MemoryButton key={n.id} memory={n} onPick={onPick} />
-                ))}
-              </div>
-            )}
-          </div>
+          {(!turn.question || saved.length > 0) && (
+            <div>
+              <Heading count={saved.length}>Saved</Heading>
+              {saved.length === 0 ? (
+                <p className={`mt-1 text-[13px] text-zinc-400 ${turn.open ? 'map-wait' : ''}`}>
+                  {turn.open ? 'Reading your message for facts' : 'Nothing new so far.'}
+                </p>
+              ) : (
+                <div className="-mx-2 mt-1">
+                  {saved.map((n) => (
+                    <MemoryButton key={n.id} memory={n} onPick={onPick} />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
           {turn.replaced.length > 0 && (
             <div>
               <Heading count={turn.replaced.length}>Replaced by your message</Heading>

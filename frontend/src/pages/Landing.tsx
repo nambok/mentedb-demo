@@ -1,5 +1,6 @@
 import { Suspense, lazy, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
+import { loadSoon, type DEMOS } from './load'
 import { Change } from '../components/ui'
 
 // It brings the text of the whole conversation, so it loads after the page.
@@ -46,9 +47,9 @@ function Both({ about, rows }: { about: string; rows: Array<[who: string, what: 
   )
 }
 
-function Demo({ to, title, text, children }: { to: string; title: string; text: string; children: ReactNode }) {
+function Demo({ to, title, text, children }: { to: keyof typeof DEMOS; title: string; text: string; children: ReactNode }) {
   return (
-    <Link to={to} className={card}>
+    <Link to={to} className={card} {...loadSoon(to)}>
       <Title>{title}</Title>
       <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">{text}</p>
       <div className="mt-5 border-t border-zinc-800 pt-4">{children}</div>
@@ -79,7 +80,7 @@ export default function Landing() {
           MenteDB is an open source memory for AI agents. These five demos run on the real engine, live, and need no account.
         </p>
 
-        <Link to="/long-conversation" className={`${card} mt-8 lg:grid lg:grid-cols-[1fr_1.4fr] lg:gap-10`}>
+        <Link to="/long-conversation" {...loadSoon('/long-conversation')} className={`${card} mt-8 lg:grid lg:grid-cols-[1fr_1.4fr] lg:gap-10`}>
           <div className="flex flex-col justify-center">
             <Title big>One long conversation</Title>
             <p className="mt-2 leading-relaxed text-zinc-400">

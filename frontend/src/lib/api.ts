@@ -158,10 +158,26 @@ export interface ExploreResponse {
     used: boolean | null;
   }>;
   response?: string | null;
+  /** The message only asked. */
+  question?: boolean;
   nodes: GraphNodeT[];
   edges: GraphEdgeT[];
   /** False when the engine's list could not be read this time. */
   listed: boolean;
+}
+
+declare global {
+  interface Window {
+    /** Asked for by the HTML of the graph page, see pages.ts. */
+    earlyGraph?: Promise<ExploreResponse | null>;
+  }
+}
+
+/** The graph the page has already asked for, once. */
+export async function earlyGraph(): Promise<ExploreResponse | null> {
+  const early = window.earlyGraph;
+  delete window.earlyGraph;
+  return (await early) ?? null;
 }
 
 /** Run arbitrary text through the real engine: extract, store, relate, recall.

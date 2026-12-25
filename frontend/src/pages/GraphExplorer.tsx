@@ -2,9 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { motion, AnimatePresence, useReducedMotion } from 'framer-motion'
 import { ArrowLeft, CornerDownLeft, ExternalLink, X } from 'lucide-react'
-import { explore, whoseIs, type ExploreResponse, type GraphNodeT } from '../lib/api'
+import { earlyGraph, explore, whoseIs, type ExploreResponse, type GraphNodeT } from '../lib/api'
 import { memoryType } from '../data/memoryTypes'
 import { PAIRS, QUESTIONS } from '../data/graphSuggestions'
+import { SHARED_SESSION, VISIT_KEY } from '../data/graphSession'
 import GraphMap, { type MapNode } from '../graph/GraphMap'
 import GraphPanel, { type Turn } from '../graph/GraphPanel'
 import { toLinks, type MapLink } from '../graph/relations'
@@ -16,11 +17,13 @@ import { toLinks, type MapLink } from '../graph/relations'
 // it lands. Other visitors' memories arrive through the same quiet look.
 // ---------------------------------------------------------------------------
 
-// Everyone explores the same space; a cleanup removes memories after 3 hours.
-const SHARED_SESSION = 'graph-shared-v2'
-
 // Every look counts against the visitor's hourly limit, so not too often.
 const LOOK_AGAIN_MS = 15_000
+
+// When to look for what a message added, in ms after the look before. A question
+// seldom adds anything.
+const LOOKS = [900, 1200, 1500, 2000, 2000]
+const LOOKS_AFTER_QUESTION = [2000, 4000]
 
 const messageOf = (e: unknown) =>
   e instanceof Error && e.message ? e.message : 'The memory service did not answer. Please try again.'
@@ -28,7 +31,7 @@ const delay = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 /** The same visitor after a reload: what they told the graph stays theirs. */
 function thisVisit(): string {
-  const key = 'graph-visit'
+  const key = VISIT_KEY
   try {
     const known = sessionStorage.getItem(key)
     if (known) return known
@@ -129,7 +132,7 @@ export default function GraphExplorer() {
 
   const load = useCallback(async () => {
     try {
-      take(await explore(SHARED_SESSION, '', 0, conversationId))
+      take((await earlyGraph()) ?? (await explore(SHARED_SESSION, '', 0, conversationId)))
       setError(null)
     } catch (e) {
       setError(messageOf(e))
@@ -173,6 +176,12 @@ export default function GraphExplorer() {
     }
   }, [])
 
+  /** On the map a click beside everything first lets go of a memory, then of the question. */
+  const pick = (id: string | null) => {
+    if (!id && !picked) setTurn((t) => (t?.answered && !t.open ? { ...t, onMap: false } : t))
+    setPicked(id)
+  }
+
   async function submit(raw: string) {
     const text = raw.trim()
     if (!text || busy) return
@@ -195,6 +204,8 @@ export default function GraphExplorer() {
       replaced: [],
       open: true,
       answered: false,
+      question: false,
+      onMap: true,
     })
 
     // A memory counts as saved from this message when it is new and the engine
@@ -211,14 +222,16 @@ export default function GraphExplorer() {
       return saved.length
     }
 
+    let res: ExploreResponse
     try {
-      const res = await explore(SHARED_SESSION, text, current, conversationId)
+      res = await explore(SHARED_SESSION, text, current, conversationId)
       if (currentRef.current !== current) return
       const inList = new Set(res.nodes.map((n) => n.id))
       setSaid((all) => [...all, text])
       update((t) => ({
         ...t,
         answered: true,
+        question: !!res.question,
         answer: res.response ?? null,
         recalled: res.recalled.map((r) => ({
           id: r.id && inList.has(r.id) ? r.id : null,
@@ -243,8 +256,9 @@ export default function GraphExplorer() {
     // Facts are read out of the message behind the answer. Once they land, look
     // once more: their links are written a moment later.
     let landed = 0
-    for (let i = 0; i < 8 && landed < 2; i++) {
-      await delay(1700)
+    for (const ms of res.question ? LOOKS_AFTER_QUESTION : LOOKS) {
+      if (landed >= 2) break
+      await delay(ms)
       if (currentRef.current !== current) return
       try {
         if (settle(await explore(SHARED_SESSION, '', 0, conversationId)) > 0) landed++
@@ -253,7 +267,9 @@ export default function GraphExplorer() {
       }
       if (currentRef.current !== current) return
     }
-    update((t) => ({ ...t, open: false }))
+    // What was told is on the map as a memory now. A question stays, with its lines
+    // to what it brought back, until somebody clicks beside it.
+    update((t) => ({ ...t, open: false, onMap: t.onMap && t.question && t.saved.length === 0 }))
     quietRef.current = true
   }
 
@@ -264,7 +280,7 @@ export default function GraphExplorer() {
   }, [graph, nodes])
 
   const mapLinks = useMemo<MapLink[]>(() => {
-    if (!turn?.open) return links
+    if (!turn?.onMap) return links
     return [
       ...links,
       ...turn.recalled.flatMap((r) =>
@@ -304,7 +320,7 @@ export default function GraphExplorer() {
     const created = new Map(nodes.map((n) => [n.id, n.created_at]))
     const weight = (n: MapNode) => (n.state === 'recalled' ? 100 : n.state ? 200 : 0) + (degree.get(n.id) ?? 0)
     all.sort((a, b) => weight(b) - weight(a) || (created.get(b.id) ?? 0) - (created.get(a.id) ?? 0))
-    if (turn?.open) {
+    if (turn?.onMap) {
       all.unshift({ id: turn.id, content: turn.text, memory_type: 'said', state: 'said', replaced: false, whose: '' })
     }
     return all
@@ -316,7 +332,7 @@ export default function GraphExplorer() {
       for (const l of links) if (l.a === picked || l.b === picked) set.add(l.a).add(l.b)
       return set
     }
-    if (turn?.open && (turn.recalled.some((r) => r.id) || turn.saved.length)) {
+    if (turn?.onMap && (turn.recalled.some((r) => r.id) || turn.saved.length)) {
       const set = new Set([turn.id, ...turn.recalled.flatMap((r) => (r.id ? [r.id] : [])), ...turn.saved])
       for (const l of links) if (l.kind === 'replaces' && turn.saved.includes(l.a)) set.add(l.b)
       return set
@@ -399,7 +415,7 @@ export default function GraphExplorer() {
           <div className="relative mt-3 min-h-[380px] shrink-0 overflow-hidden px-3 md:min-h-0 md:flex-1 md:shrink md:px-5">
             <div className="bg-dotgrid pointer-events-none absolute inset-0 opacity-60" aria-hidden />
             {graph ? (
-              <GraphMap nodes={mapNodes} links={mapLinks} picked={picked} lit={lit} still={still} onPick={setPicked} />
+              <GraphMap nodes={mapNodes} links={mapLinks} picked={picked} lit={lit} still={still} onPick={pick} />
             ) : (
               !error && <Waiting />
             )}

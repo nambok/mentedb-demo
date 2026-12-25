@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import type { Plugin } from 'vite'
 import { NOT_FOUND_TITLE, TITLES } from './src/data/titles.ts'
+import { SHARED_SESSION, VISIT_KEY } from './src/data/graphSession.ts'
 
 // What search engines and AI assistants read. They ask for a page and often do
 // not run its JavaScript, so the build writes one HTML file per page, with its
@@ -143,6 +144,20 @@ function structuredData(page: Page) {
   return JSON.stringify({ '@context': 'https://schema.org', '@graph': page.path === '/' ? [app] : [app, trail] })
 }
 
+// The graph is asked for while the page itself still loads, and the page takes it
+// over when it starts (src/lib/api.ts).
+const EARLY_GRAPH = `<script>
+      (function () {
+        var visit
+        try { visit = sessionStorage.getItem('${VISIT_KEY}') || undefined } catch (e) {}
+        window.earlyGraph = fetch('/api/explore', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: '${SHARED_SESSION}', text: '', turn_id: 0, conversation_id: visit })
+        }).then(function (r) { return r.ok ? r.json() : null }, function () { return null })
+      })()
+    </script>`
+
 function head(page: Page, script?: string) {
   const [title, description] = [esc(page === NOT_FOUND ? NOT_FOUND_TITLE : TITLES[page.path]), esc(page.description)]
   if (page === NOT_FOUND) return `<title>${title}</title>\n    <meta name="robots" content="noindex" />`
@@ -157,6 +172,7 @@ function head(page: Page, script?: string) {
     `<meta name="twitter:description" content="${description}" />`,
     `<script type="application/ld+json">${structuredData(page)}</script>`,
   ]
+  if (page.path === '/graph') lines.push(EARLY_GRAPH)
   if (script) lines.push(`<link rel="modulepreload" crossorigin href="/${script}" />`)
   return lines.join('\n    ')
 }

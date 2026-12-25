@@ -710,6 +710,7 @@ async function handleExplore(
   // ones it used, so the page can show them. No answer when the model is down.
   let response: string | null = null;
   let used: number[] | null = null;
+  let question = false;
   if (text && text.trim()) {
     try {
       const said = await exploreAnswer(
@@ -718,6 +719,7 @@ async function handleExplore(
       );
       response = said.answer;
       used = said.used;
+      question = said.question;
     } catch (err) {
       console.error("explore reply generation failed:", err);
     }
@@ -726,6 +728,7 @@ async function handleExplore(
   return respond(200, {
     recalled: recalled.map((r, i) => ({ ...r, used: used?.includes(i) ?? null })),
     response,
+    question,
     nodes,
     edges: await relations,
     listed,
