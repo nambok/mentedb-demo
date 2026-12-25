@@ -138,6 +138,10 @@ export interface GraphNodeT {
   yours: boolean | null;
 }
 
+/** Who told the shared graph this one, in a visitor's words. */
+export const whoseIs = (n: GraphNodeT) =>
+  n.example ? 'example' : n.yours ? 'yours' : n.yours === false ? 'from a visitor' : '';
+
 export interface GraphEdgeT {
   source: string;
   target: string;

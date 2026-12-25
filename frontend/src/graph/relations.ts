@@ -1,6 +1,6 @@
 import type { GraphEdgeT } from '../lib/api'
 
-export type LinkKind = 'replaces' | 'disagrees' | 'other'
+export type LinkKind = 'replaces' | 'disagrees' | 'recalled' | 'other'
 
 export interface MapLink {
   key: string
@@ -11,6 +11,8 @@ export interface MapLink {
   label: string
   /** How sure the engine is, 0 to 1. */
   score: number
+  /** Recalled, but the answer did not need it. */
+  quiet?: boolean
 }
 
 /** The engine's own relation names, in a visitor's words: read from the first
@@ -29,6 +31,7 @@ const WORDS: Record<string, { there: string; back: string; kind?: LinkKind }> = 
 const plain = (type: string) => type.replace(/_/g, ' ')
 
 export function relationWords(link: MapLink, from: string): string {
+  if (link.kind === 'recalled') return 'recalled for your message'
   const type = link.key.split('|')[2]
   const words = WORDS[type]
   if (!words) return plain(type)
