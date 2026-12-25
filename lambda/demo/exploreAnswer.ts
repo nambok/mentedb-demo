@@ -28,6 +28,11 @@ const SAID_BY: Record<Counted, string> = {
 
 const LONGEST = 400;
 
+/** Room for the whole reply. Every fact is written back in it, so a long one is
+ *  named by its beginning: one long memory must not cut off everyone's answers. */
+const REPLY_TOKENS = 1600;
+const nameOf = (f: ToldFact) => (f.content.length > 200 ? `${f.content.slice(0, 200)}...` : f.content);
+
 const counted = (facts: ToldFact[]) => facts.filter((f): f is ToldFact & { by: Counted } => f.by !== "other");
 
 export function explorePrompt(facts: ToldFact[]): string {
@@ -47,7 +52,7 @@ export function explorePrompt(facts: ToldFact[]): string {
     ...(list.length ? ["Who said the facts:", ...list.map((f) => `- ${f.content} (${SAID_BY[f.by]})`)] : ["There are no facts."]),
     "",
     "The JSON object to fill in:",
-    `{"kind":"","about":"","facts":{${list.map((f) => `${JSON.stringify(f.content)}:{"says":"","fits":""}`).join(",")}},"news":"","answer":""}`,
+    `{"kind":"","about":"","facts":{${list.map((f) => `${JSON.stringify(nameOf(f))}:{"says":"","fits":""}`).join(",")}},"news":"","answer":""}`,
   ].join("\n");
 }
 
@@ -80,7 +85,7 @@ export function readExploreAnswer(text: string, facts: ToldFact[]): ExploreAnswe
   const verdicts = [...text.matchAll(/"((?:[^"\\]|\\.)+)"\s*:\s*\{([^{}]*)\}/g)];
   const goneBy = new Set(verdicts.filter((v) => /"fits"\s*:\s*"?yes/i.test(v[2])).map((v) => letters(v[1])));
   const used = verdicts.length
-    ? facts.flatMap((f, i) => (f.by !== "other" && goneBy.has(letters(f.content)) ? [i] : []))
+    ? facts.flatMap((f, i) => (f.by !== "other" && goneBy.has(letters(nameOf(f))) ? [i] : []))
     : null;
   return { answer: reply.slice(0, LONGEST), used };
 }
@@ -90,7 +95,7 @@ export async function exploreAnswer(message: string, facts: ToldFact[]): Promise
   // it often hands the visitor's own sentence back.
   const content = `${explorePrompt(facts)}\n\nThe message of the visitor:\n${message}`;
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], 1200);
+    const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], REPLY_TOKENS);
     const read = readExploreAnswer(text, facts);
     if (read) return read;
   }
