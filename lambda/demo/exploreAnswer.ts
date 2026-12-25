@@ -6,6 +6,8 @@ export interface ExploreAnswer {
   answer: string;
   /** Places in the list of facts, null when the model did not say. */
   used: number[] | null;
+  /** The message only asked, and told nothing. */
+  question: boolean;
 }
 
 export interface ToldFact {
@@ -79,7 +81,7 @@ export function readExploreAnswer(text: string, facts: ToldFact[]): (ExploreAnsw
   if (!reply) {
     // Plain words are an answer too. Anything that looks like a broken object is not.
     const plain = text.trim();
-    return plain && !/[{}[\]"]/.test(plain) ? { answer: plain.slice(0, LONGEST), used: null, asked: true } : null;
+    return plain && !/[{}[\]"]/.test(plain) ? { answer: plain.slice(0, LONGEST), used: null, asked: true, question: false } : null;
   }
   // Behind every fact stands whether it fits.
   const verdicts = [...text.matchAll(/"((?:[^"\\]|\\.)+)"\s*:\s*\{([^{}]*)\}/g)];
@@ -87,7 +89,7 @@ export function readExploreAnswer(text: string, facts: ToldFact[]): (ExploreAnsw
   const used = verdicts.length
     ? facts.flatMap((f, i) => (f.by !== "other" && goneBy.has(letters(nameOf(f))) ? [i] : []))
     : null;
-  return { answer: reply.slice(0, LONGEST), used, asked: does !== "news" };
+  return { answer: reply.slice(0, LONGEST), used, asked: does !== "news", question: does === "question" };
 }
 
 /** The facts the finished answer takes something from. While it writes, the model
@@ -119,15 +121,15 @@ export async function exploreAnswer(message: string, facts: ToldFact[]): Promise
     const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], REPLY_TOKENS);
     const read = readExploreAnswer(text, facts);
     if (!read) continue;
-    const { answer, asked } = read;
-    if (!asked) return { answer, used: read.used };
+    const { answer, asked, question } = read;
+    if (!asked) return { answer, used: read.used, question };
     // Without it the marks are less sure, and the answer is as good.
     const taken = await takenFrom(message, answer, facts).catch(() => []);
     const used = read.used || taken.length ? [...new Set([...(read.used ?? []), ...taken])].sort((a, b) => a - b) : null;
     // An answer from none of the facts is asked for once more: now and then the
     // model overlooks the one that fits.
-    if (used?.length || !counted(facts).length) return { answer, used };
-    first ??= { answer, used };
+    if (used?.length || !counted(facts).length) return { answer, used, question };
+    first ??= { answer, used, question };
   }
   if (first) return first;
   throw new Error("the model gave no answer that can be shown");

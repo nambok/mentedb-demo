@@ -34,7 +34,7 @@ body {
   50% { opacity: 0.8; }
 }
 .box-in { animation: box-in 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
-.map-flow { animation: map-flow 0.9s linear infinite; }
+.map-flow { animation: map-flow 0.9s linear 4; }
 .map-wait { animation: map-wait 1.6s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) {
   .box-in, .map-flow, .map-wait { animation: none; }

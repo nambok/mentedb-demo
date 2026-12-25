@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect } from 'react'
 import { BrowserRouter, Routes, Route, useLocation } from 'react-router-dom'
 import Landing from './pages/Landing'
 import { NOT_FOUND_TITLE, TITLES } from './data/titles'
+import { DEMOS } from './pages/load'
 
 // Explicit GA4 page_view per SPA route change, so /chat and /graph views are
 // tracked regardless of the property's Enhanced Measurement setting.
@@ -24,11 +25,11 @@ function RouteTracker() {
 
 // Lazy routes: the landing stays featherweight; a demo only loads when someone
 // opens it.
-const Chat = lazy(() => import('./pages/Chat'))
-const GraphExplorer = lazy(() => import('./pages/GraphExplorer'))
-const AgentFiles = lazy(() => import('./pages/AgentFiles'))
-const TwoPeople = lazy(() => import('./pages/TwoPeople'))
-const LongConversation = lazy(() => import('./pages/LongConversation'))
+const Chat = lazy(DEMOS['/chat'])
+const GraphExplorer = lazy(DEMOS['/graph'])
+const AgentFiles = lazy(DEMOS['/agent-files'])
+const TwoPeople = lazy(DEMOS['/two-people'])
+const LongConversation = lazy(DEMOS['/long-conversation'])
 
 function PageLoader() {
   return (

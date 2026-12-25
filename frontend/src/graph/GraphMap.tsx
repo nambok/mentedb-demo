@@ -112,14 +112,20 @@ export default function GraphMap({ nodes, links: allLinks, picked, lit, still, o
   const loopRef = useRef(0)
   const dragRef = useRef<{ id: string; dx: number; dy: number; moved: boolean; x0: number; y0: number } | null>(null)
 
-  const draw = useCallback(() => {
+  const lastRef = useRef(0)
+
+  const draw = useCallback((now: number) => {
     let moving = false
     const drag = dragRef.current
     if (drag?.moved && areaRef.current) {
       arrange([...boxesRef.current.values()], [...labelsRef.current.values()], areaRef.current, 3, 5)
       moving = true
     }
-    const ease = still ? 1 : 0.13
+    // By the clock and not by the frame, so a slow computer draws fewer steps and
+    // still arrives in half a second.
+    const passed = Math.min(Math.max(now - lastRef.current, 8), 250)
+    lastRef.current = now
+    const ease = still ? 1 : 1 - Math.exp(-passed / 85)
     const step = (id: string, target: Box, el: HTMLElement | undefined) => {
       const at = shownRef.current.get(id) ?? { x: target.x, y: target.y }
       const k = drag?.id === id ? 1 : ease
@@ -160,10 +166,11 @@ export default function GraphMap({ nodes, links: allLinks, picked, lit, still, o
 
   const run = useCallback(() => {
     cancelAnimationFrame(loopRef.current)
-    const tick = () => {
-      if (draw()) loopRef.current = requestAnimationFrame(tick)
+    const tick = (now: number) => {
+      if (draw(now)) loopRef.current = requestAnimationFrame(tick)
     }
-    tick()
+    lastRef.current = performance.now()
+    tick(lastRef.current)
   }, [draw])
   useEffect(() => () => cancelAnimationFrame(loopRef.current), [])
 
