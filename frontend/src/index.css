@@ -19,6 +19,27 @@ body {
   .map-in { animation: none; }
 }
 
+/* The map of the graph demo: its dots, a box arriving, and the links of a recall. */
+.bg-dotgrid {
+  background-image: radial-gradient(rgba(63, 63, 70, 0.35) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
+@keyframes box-in {
+  from { opacity: 0; transform: scale(0.7); }
+  to { opacity: 1; transform: scale(1); }
+}
+@keyframes map-flow { to { stroke-dashoffset: -22; } }
+@keyframes map-wait {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 0.8; }
+}
+.box-in { animation: box-in 0.45s cubic-bezier(0.16, 1, 0.3, 1) both; }
+.map-flow { animation: map-flow 0.9s linear infinite; }
+.map-wait { animation: map-wait 1.6s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .box-in, .map-flow, .map-wait { animation: none; }
+}
+
 :focus-visible { outline: 2px solid #34d399; outline-offset: 2px; }
 
 ::-webkit-scrollbar { width: 6px; }
