@@ -232,6 +232,17 @@ function handler(event) {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
     });
 
+    // Tells the API the address of the visitor, over anything the visitor sent.
+    const visitorAddress = new cloudfront.Function(this, "DemoVisitorAddress", {
+      code: cloudfront.FunctionCode.fromInline(`
+function handler(event) {
+  event.request.headers['x-visitor-address'] = { value: event.viewer.ip };
+  return event.request;
+}
+      `),
+      runtime: cloudfront.FunctionRuntime.JS_2_0,
+    });
+
     const distribution = new cloudfront.Distribution(this, "DemoDistribution", {
       defaultBehavior: {
         origin: origins.S3BucketOrigin.withOriginAccessControl(demoBucket, {
@@ -256,6 +267,9 @@ function handler(event) {
           cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
           originRequestPolicy:
             cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+          functionAssociations: [
+            { function: visitorAddress, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
+          ],
         },
       },
       domainNames: [demoDomainName],

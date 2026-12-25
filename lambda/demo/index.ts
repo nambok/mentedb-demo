@@ -1364,9 +1364,9 @@ export const handler = async (
   }
 
   // Rate limiting
-  const clientIp =
-    event.headers?.["x-forwarded-for"]?.split(",")[0]?.trim() ??
-    event.requestContext.http.sourceIp;
+  // CloudFront writes who the visitor is. The usual header begins with whatever
+  // the visitor put there, a new address for every request if they like.
+  const clientIp = event.headers?.["x-visitor-address"] ?? event.requestContext.http.sourceIp;
 
   const withinLimit = await checkRateLimit(clientIp);
   if (!withinLimit) {
