@@ -20,38 +20,43 @@ export type Teller = "visitor" | "other" | "example" | "unknown";
  *  model takes "the user" in it for the visitor who asks. */
 type Counted = Exclude<Teller, "other">;
 
-const HEADINGS: Record<Counted, string> = {
-  visitor: "Said by the visitor who writes now. The user in them is this visitor, so they answer what is asked about I and my:",
-  example: "Examples about the team of this demo. They answer any question they fit:",
-  unknown: "Nobody knows who said these. The user in them may be somebody else:",
+const SAID_BY: Record<Counted, string> = {
+  visitor: "this visitor",
+  example: "example",
+  unknown: "unknown",
 };
 
 const LONGEST = 400;
 
+const counted = (facts: ToldFact[]) => facts.filter((f): f is ToldFact & { by: Counted } => f.by !== "other");
+
 export function explorePrompt(facts: ToldFact[]): string {
+  const list = counted(facts);
   return [
-    "You are a memory that many visitors share. A visitor writes one message, and you speak to this visitor. Fill in four fields, in this order. Always write the JSON object and nothing else.",
+    "You are a memory that many visitors share. A visitor writes one message, and you speak to this visitor. Fill in the JSON object at the end and write nothing else.",
     "",
     '"kind": one word for what the message does. "news" when it tells you something, "question" when it wants something answered or told, "both" when it does both.',
+    '"about": the person, thing or matter the message is about, in a few words.',
+    '"facts": the whole list, already written for you. Copy it and fill in two things for every fact, each judged by itself. "says": what the fact says about what you wrote in "about", in a few words, or "nothing". A part of the fact is enough, even if the rest is about something else or another fact already answers. "fits": "yes" when it says something about it, "no" when it is about something else.',
     '"news": for "news" and "both". One short sentence to the visitor with what you know now. It is you who speaks, so turn the message around: what the visitor says with I, my, we and our becomes you and your. "I sold my boat" becomes "You sold your boat." Keep every name, number and date. When a fact below said otherwise about the same thing, add what it was before. Empty for "question".',
-    '"answer": for "question" and "both". At most two short sentences, from the facts below and nothing else, with their exact names, numbers and dates. When several facts answer it, name them all. When none answers it, say that this visitor has not told you that yet. Never guess, and never mention fact numbers. Empty for "news".',
-    '"used": the numbers of the facts you needed for it, and no others.',
+    '"answer": for "question" and "both". One to three short sentences, from the facts that fit and nothing else, with their exact names, numbers and dates. Say nothing about the facts that do not fit. When the message asks for one thing, answer that. When it asks about a person or thing as a whole, say what every fact that fits says. When no fact answers it, write to the visitor that they have not told you that yet. Never guess. Empty for "news".',
     "",
+    'Only "the user" in a fact said by this visitor means this visitor, and you write you for it. Whoever has a name in a fact is somebody else, also when this visitor said it: keep the name. Examples are about the team of this demo, and they answer any question they fit.',
     "Plain words, no markdown.",
     "",
-    '{"kind":"","news":"","answer":"","used":[]}',
+    ...(list.length ? ["Who said the facts:", ...list.map((f) => `- ${f.content} (${SAID_BY[f.by]})`)] : ["There are no facts."]),
     "",
-    ...(Object.keys(HEADINGS) as Counted[]).flatMap((by) => {
-      const lines = facts.flatMap((f, i) => (f.by === by ? [`${i + 1}. ${f.content}`] : []));
-      return lines.length ? [HEADINGS[by], ...lines, ""] : [];
-    }),
-    facts.some((f) => f.by !== "other") ? "" : "There are no facts.",
+    "The JSON object to fill in:",
+    `{"kind":"","about":"","facts":{${list.map((f) => `${JSON.stringify(f.content)}:{"says":"","fits":""}`).join(",")}},"news":"","answer":""}`,
   ].join("\n");
 }
 
+/** The same words, whatever the marks and spaces around them. */
+const letters = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
 /** Reads each field by itself, so one stray mark in the reply does not lose the
  *  rest. Null when there is nothing in it that can be shown. */
-export function readExploreAnswer(text: string, facts: number): ExploreAnswer | null {
+export function readExploreAnswer(text: string, facts: ToldFact[]): ExploreAnswer | null {
   const field = (name: string): string => {
     const quoted = text.match(new RegExp(`"${name}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`))?.[1];
     if (!quoted) return "";
@@ -71,11 +76,12 @@ export function readExploreAnswer(text: string, facts: number): ExploreAnswer | 
     const plain = text.trim();
     return plain && !/[{}[\]"]/.test(plain) ? { answer: plain.slice(0, LONGEST), used: null } : null;
   }
-  const list = text.match(/"used"\s*:\s*\[([\d\s,"]*)/)?.[1];
-  const used =
-    list === undefined
-      ? null
-      : [...new Set([...list.matchAll(/\d+/g)].map((n) => Number(n[0]) - 1))].filter((i) => i >= 0 && i < facts);
+  // Behind every fact stands whether it fits.
+  const verdicts = [...text.matchAll(/"((?:[^"\\]|\\.)+)"\s*:\s*\{([^{}]*)\}/g)];
+  const goneBy = new Set(verdicts.filter((v) => /"fits"\s*:\s*"?yes/i.test(v[2])).map((v) => letters(v[1])));
+  const used = verdicts.length
+    ? facts.flatMap((f, i) => (f.by !== "other" && goneBy.has(letters(f.content)) ? [i] : []))
+    : null;
   return { answer: reply.slice(0, LONGEST), used };
 }
 
@@ -84,8 +90,8 @@ export async function exploreAnswer(message: string, facts: ToldFact[]): Promise
   // it often hands the visitor's own sentence back.
   const content = `${explorePrompt(facts)}\n\nThe message of the visitor:\n${message}`;
   for (let attempt = 1; attempt <= 2; attempt++) {
-    const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], 300);
-    const read = readExploreAnswer(text, facts.length);
+    const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], 1200);
+    const read = readExploreAnswer(text, facts);
     if (read) return read;
   }
   throw new Error("the model gave no answer that can be shown");
