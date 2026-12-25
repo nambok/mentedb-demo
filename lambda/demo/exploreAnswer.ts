@@ -61,7 +61,7 @@ const letters = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu,
 
 /** Reads each field by itself, so one stray mark in the reply does not lose the
  *  rest. Null when there is nothing in it that can be shown. */
-export function readExploreAnswer(text: string, facts: ToldFact[]): ExploreAnswer | null {
+export function readExploreAnswer(text: string, facts: ToldFact[]): (ExploreAnswer & { asked: boolean }) | null {
   const field = (name: string): string => {
     const quoted = text.match(new RegExp(`"${name}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`))?.[1];
     if (!quoted) return "";
@@ -79,7 +79,7 @@ export function readExploreAnswer(text: string, facts: ToldFact[]): ExploreAnswe
   if (!reply) {
     // Plain words are an answer too. Anything that looks like a broken object is not.
     const plain = text.trim();
-    return plain && !/[{}[\]"]/.test(plain) ? { answer: plain.slice(0, LONGEST), used: null } : null;
+    return plain && !/[{}[\]"]/.test(plain) ? { answer: plain.slice(0, LONGEST), used: null, asked: true } : null;
   }
   // Behind every fact stands whether it fits.
   const verdicts = [...text.matchAll(/"((?:[^"\\]|\\.)+)"\s*:\s*\{([^{}]*)\}/g)];
@@ -87,17 +87,48 @@ export function readExploreAnswer(text: string, facts: ToldFact[]): ExploreAnswe
   const used = verdicts.length
     ? facts.flatMap((f, i) => (f.by !== "other" && goneBy.has(letters(nameOf(f))) ? [i] : []))
     : null;
-  return { answer: reply.slice(0, LONGEST), used };
+  return { answer: reply.slice(0, LONGEST), used, asked: does !== "news" };
+}
+
+/** The facts the finished answer takes something from. While it writes, the model
+ *  often answers from a fact it has just called unfit, so it is asked afterwards. */
+async function takenFrom(message: string, answer: string, facts: ToldFact[]): Promise<number[]> {
+  const list = facts.flatMap((f, i) => (f.by === "other" ? [] : [{ i, name: nameOf(f) }]));
+  if (!list.length) return [];
+  const content = [
+    "Somebody asked a question and got an answer that was written from a list of facts.",
+    "",
+    `Question: ${message}`,
+    `Answer: ${answer}`,
+    "",
+    "Facts:",
+    ...list.map((f, n) => `${n + 1}. ${f.name}`),
+    "",
+    "From which facts does the answer take what it says? Reply with their numbers only, separated by commas. When it takes nothing from any of them, reply 0.",
+  ].join("\n");
+  const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], 60);
+  return [...text.matchAll(/\d+/g)].flatMap((n) => list[Number(n[0]) - 1]?.i ?? []);
 }
 
 export async function exploreAnswer(message: string, facts: ToldFact[]): Promise<ExploreAnswer> {
   // Told in the message itself, the model speaks to the visitor. As a system prompt
   // it often hands the visitor's own sentence back.
   const content = `${explorePrompt(facts)}\n\nThe message of the visitor:\n${message}`;
+  let first: ExploreAnswer | null = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     const { text } = await callBedrock(CHAT_STYLE, [{ role: "user", content }], REPLY_TOKENS);
     const read = readExploreAnswer(text, facts);
-    if (read) return read;
+    if (!read) continue;
+    const { answer, asked } = read;
+    if (!asked) return { answer, used: read.used };
+    // Without it the marks are less sure, and the answer is as good.
+    const taken = await takenFrom(message, answer, facts).catch(() => []);
+    const used = read.used || taken.length ? [...new Set([...(read.used ?? []), ...taken])].sort((a, b) => a - b) : null;
+    // An answer from none of the facts is asked for once more: now and then the
+    // model overlooks the one that fits.
+    if (used?.length || !counted(facts).length) return { answer, used };
+    first ??= { answer, used };
   }
+  if (first) return first;
   throw new Error("the model gave no answer that can be shown");
 }
