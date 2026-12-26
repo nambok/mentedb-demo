@@ -9,7 +9,7 @@ import {
 import { callBedrock } from "./bedrock";
 import { LONG_AGENT_ID, LONG_PROJECT, LONG_USER_ID, answerLongQuestion, recall } from "./longConversation";
 import { STORY_VERSION, readLoading, writeLoading, type Loading } from "./longRecord";
-import { callTool, mentedbRestGet, type MentedbAccess } from "./mentedb";
+import { MentedbError, callTool, mentedbRestGet, type MentedbAccess } from "./mentedb";
 import { getSecrets } from "./secrets";
 
 // Runs on a schedule. It loads the long conversation into MenteDB message by
@@ -48,6 +48,15 @@ async function storedCopy(to: MentedbAccess): Promise<Stored[]> {
     after = page.next ?? "";
   } while (after);
   return found;
+}
+
+/** A message and its reply go together, so the second one asked for may be gone. */
+async function forget(to: MentedbAccess, id: string): Promise<void> {
+  try {
+    await callTool(to, "forget_memory", { id, agent_id: LONG_AGENT_ID, user_id: LONG_USER_ID });
+  } catch (err) {
+    if (!(err instanceof MentedbError && err.status === 404)) throw err;
+  }
 }
 
 async function memoriesOf(to: MentedbAccess, session: string): Promise<number> {
@@ -97,7 +106,7 @@ export async function loadLong(to: MentedbAccess, timeLeft: () => number): Promi
     console.log(`starting anew, forgetting ${stored.length} memories of an earlier copy`);
     for (const m of stored) {
       if (timeLeft() < SPARE_MS) return false;
-      await callTool(to, "forget_memory", { id: m.id, agent_id: LONG_AGENT_ID, user_id: LONG_USER_ID });
+      await forget(to, m.id);
     }
     now = { version: STORY_VERSION, step: found?.step ?? 0, record: { exchanges: [] } };
   } else {
