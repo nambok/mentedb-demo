@@ -17,6 +17,15 @@ export function uuidFrom(name: string): string {
   ].join("-");
 }
 
+/** An answer of MenteDB that is not a success. */
+export class MentedbError extends Error {
+  readonly status: number;
+  constructor(what: string, status: number, text: string) {
+    super(`MenteDB ${what} failed (${status}): ${text}`);
+    this.status = status;
+  }
+}
+
 export async function callTool(
   access: MentedbAccess,
   toolName: string,
@@ -33,7 +42,7 @@ export async function callTool(
 
   if (!resp.ok) {
     const text = await resp.text();
-    throw new Error(`MenteDB ${toolName} failed (${resp.status}): ${text}`);
+    throw new MentedbError(toolName, resp.status, text);
   }
 
   const data = (await resp.json()) as {
@@ -66,7 +75,7 @@ export async function mentedbRestGet(
 
   if (!resp.ok) {
     const text = await resp.text();
-    throw new Error(`MenteDB GET ${path} failed (${resp.status}): ${text}`);
+    throw new MentedbError(`GET ${path}`, resp.status, text);
   }
 
   return resp.json();
