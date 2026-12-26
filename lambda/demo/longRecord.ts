@@ -10,8 +10,11 @@ const ddb = new DynamoDBClient({});
 const KEY = { pk: { S: "long-conversation" } };
 const table = () => process.env.RATE_LIMIT_TABLE ?? "mentedb-demo-rate-limits";
 
-/** Changes with the text, so a new text is loaded anew. */
-export const STORY_VERSION = createHash("sha1").update(JSON.stringify(SESSIONS)).digest("hex").slice(0, 16);
+/** Raise it to load the same text again, when a new engine should be recorded. */
+const RECORDING = 2;
+
+/** Changes with the text and the recording, so either is loaded anew. */
+export const STORY_VERSION = createHash("sha1").update(`${RECORDING} ${JSON.stringify(SESSIONS)}`).digest("hex").slice(0, 16);
 
 export interface Loading {
   version: string;
