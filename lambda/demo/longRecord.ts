@@ -11,7 +11,7 @@ const KEY = { pk: { S: "long-conversation" } };
 const table = () => process.env.RATE_LIMIT_TABLE ?? "mentedb-demo-rate-limits";
 
 /** Raise it to load the same text again, when a new engine should be recorded. */
-const RECORDING = 2;
+const RECORDING = 3;
 
 /** Changes with the text and the recording, so either is loaded anew. */
 export const STORY_VERSION = createHash("sha1").update(`${RECORDING} ${JSON.stringify(SESSIONS)}`).digest("hex").slice(0, 16);
