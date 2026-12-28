@@ -39,7 +39,6 @@ export async function recall(
     agent_id: LONG_AGENT_ID,
     user_id: LONG_USER_ID,
     project_context: LONG_PROJECT,
-    max_items: 10,
     ...(newSession ? { session_id: newSession } : {}),
   })) as {
     memories?: Array<{
